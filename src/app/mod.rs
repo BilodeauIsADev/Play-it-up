@@ -4,6 +4,8 @@
 mod images;
 mod lazy;
 mod views;
+#[cfg(windows)]
+mod win32;
 
 pub use views::{clock, model};
 
@@ -53,6 +55,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
             let _ = w.hide();
         }
     });
+    #[cfg(windows)]
+    hook_window(win.as_weak(), 40);
     std::thread::spawn(move || {
         // Opening the store can wait on the OS keyring (an unlock prompt), so not on the UI thread.
         let store = Store::open();
@@ -68,6 +72,19 @@ pub fn run() -> Result<(), slint::PlatformError> {
         }
     });
     Ok(())
+}
+
+/// Hooks the native window once Slint has created it (after the event loop starts).
+#[cfg(windows)]
+fn hook_window(w: slint::Weak<AppWindow>, tries: u32) {
+    slint::Timer::single_shot(std::time::Duration::from_millis(50), move || {
+        if let Some(win) = w.upgrade()
+            && !win32::hook(win.window())
+            && tries > 0
+        {
+            hook_window(w, tries - 1);
+        }
+    });
 }
 
 type Epg = Rc<Lazy<Rc<Vec<EpgEntry>>, Channel, Vec<EpgEntry>>>;

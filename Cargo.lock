@@ -3752,7 +3752,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "play-it-up"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -3763,6 +3763,7 @@ dependencies = [
  "keyring",
  "keyring-core",
  "libloading 0.9.1",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "rusty-leveldb",
@@ -4601,6 +4602,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]
