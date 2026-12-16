@@ -1,0 +1,359 @@
+import { Theme, Icons } from "theme.slint";
+import { App, Item, NowInfo, Page, Program } from "state.slint";
+import { Backdrop, Btn, RoundBtn, Bar, LiveChip, Plate, Notice, Meta, Hit, WideCard } from "kit.slint";
+import { ListView } from "std-widgets.slint";
+
+component CatRow inherits Hit {
+    in property <string> text;
+    in property <string> count;
+    in property <bool> on;
+    label: self.text;
+    height: 40px;
+    radius: 10px;
+    accessible-checkable: true;
+    accessible-checked: self.on;
+    Rectangle {
+        border-radius: 10px;
+        background: root.on ? Theme.wash : root.hover ? Theme.faint : transparent;
+    }
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        spacing: 8px;
+        Text {
+            text: root.text;
+            color: root.on ? #fff : #f5f5f7c7;
+            font-size: 14px;
+            font-weight: root.on ? 600 : 500;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.count;
+            color: Theme.ink4;
+            font-size: 12px;
+            vertical-alignment: center;
+            horizontal-stretch: 0;
+        }
+    }
+}
+
+component ProgramBlock inherits Rectangle {
+    in property <Program> p;
+    in property <bool> sel;
+    border-radius: 10px;
+    clip: true;
+    background: root.sel ? Theme.ink : root.p.now ? #ffffff24 : Theme.faint;
+    if root.p.now: Rectangle {
+        x: 0;
+        width: root.width * root.p.done;
+        background: root.sel ? #00000014 : Theme.line;
+    }
+    VerticalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        alignment: center;
+        Text {
+            text: root.p.title;
+            color: root.sel ? #000 : root.p.now ? #fff : #f5f5f7db;
+            font-size: 13px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        if root.p.time != "": Text {
+            text: root.p.time;
+            color: root.sel ? #0000009e : Theme.ink4;
+            font-size: 11px;
+            font-weight: 500;
+            overflow: elide;
+        }
+    }
+}
+
+export component GuideRow inherits Hit {
+    in property <Item> item;
+    in property <bool> sel;
+    in property <length> chan-w;
+    private property <[Program]> progs: App.programs(root.item.id, App.epg-epoch, App.clock);
+    private property <length> tl: self.width - self.chan-w;
+    label: self.item.title;
+    height: 72px;
+    Rectangle {
+        y: root.height - 1px;
+        height: 1px;
+        background: Theme.faint;
+    }
+
+    Rectangle {
+        background: root.hover ? Theme.faint : transparent;
+        border-radius: 10px;
+    }
+
+    HorizontalLayout {
+        width: root.chan-w;
+        x: 0;
+        spacing: 12px;
+        Text {
+            text: root.item.num;
+            width: 34px;
+            color: Theme.ink4;
+            font-size: 12px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Plate {
+                item: root.item;
+            }
+        }
+
+        Text {
+            text: root.item.title;
+            color: Theme.ink;
+            font-size: 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+
+        Rectangle {
+            width: 8px;
+        }
+    }
+
+    for p in root.progs: ProgramBlock {
+        x: root.chan-w + p.x * root.tl;
+        y: 9px;
+        width: max(4px, p.w * root.tl - 6px);
+        height: root.height - 18px;
+        p: p;
+        sel: root.sel && p.now;
+    }
+    if root.progs.length == 0: ProgramBlock {
+        x: root.chan-w;
+        y: 9px;
+        width: root.tl - 6px;
+        height: root.height - 18px;
+        p: { title: "No guide information", time: "" };
+    }
+}
+
+export component LivePage inherits Rectangle {
+    private property <Item> hot: App.live.items.length > 0 ? App.live.items[min(self.hot-index, App.live.items.length - 1)] : { };
+    private property <int> hot-index: 0;
+    private property <NowInfo> now: App.now-on(self.hot.id, App.epg-epoch, App.clock);
+    private property <length> hero-h: max(300px, min(440px, self.height * 0.42));
+    private property <length> chan-w: 240px;
+    // Live grid geometry: the guide column is the window minus the 40px paddings, categories and gap.
+    private property <length> grid-w: self.width - 80px - 220px - 32px - 14px;
+    private property <int> grid-cols: max(1, floor((self.grid-w + 20px) / (250px + 20px)));
+    private property <length> card-w: (self.grid-w - (self.grid-cols - 1) * 20px) / self.grid-cols;
+    private property <int> grid-rows: ceil(App.live.items.length / self.grid-cols);
+    if !App.has-sources && App.ready: Notice {
+        text: "Add a source from Settings to start browsing channels.";
+    }
+    if App.has-sources: VerticalLayout {
+        Rectangle {
+            height: root.hero-h;
+            Backdrop {
+                item: root.hot;
+            }
+
+            if App.live.items.length > 0: VerticalLayout {
+                x: Theme.margin;
+                width: min(680px, root.width * 0.55);
+                padding-bottom: 36px;
+                alignment: end;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Plate {
+                        item: root.hot;
+                    }
+
+                    Text {
+                        text: root.hot.title;
+                        color: Theme.ink;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        LiveChip { }
+                    }
+                }
+
+                Text {
+                    text: root.now.progress >= 0 ? root.now.title : root.hot.title;
+                    color: Theme.ink;
+                    font-size: root.hero-h > 380px ? 48px : 38px;
+                    font-weight: 700;
+                    letter-spacing: -1.5px;
+                    overflow: elide;
+                }
+
+                Meta {
+                    text: root.now.progress >= 0 ? root.now.time + (root.now.left != "" ? " · " + root.now.left : "") : root.hot.sub;
+                }
+
+                if root.now.progress >= 0: VerticalLayout {
+                    padding-top: 12px;
+                    alignment: start;
+                    Bar {
+                        width: 360px;
+                        value: root.now.progress;
+                    }
+                }
+                HorizontalLayout {
+                    padding-top: 22px;
+                    spacing: 12px;
+                    alignment: start;
+                    Btn {
+                        text: "Watch Live";
+                        icon: Icons.play;
+                        clicked => {
+                            App.activate(root.hot);
+                        }
+                    }
+
+                    RoundBtn {
+                        size: 48px;
+                        icon: App.is-fav(root.hot.id, App.fav-epoch) ? Icons.heart-fill : Icons.heart;
+                        ink: App.is-fav(root.hot.id, App.fav-epoch) ? #ff375f : Theme.ink;
+                        label: "Favorite";
+                        clicked => {
+                            App.toggle-fav(root.hot.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: 40px;
+            padding-right: 40px;
+            spacing: 32px;
+            VerticalLayout {
+                width: 220px;
+                spacing: 6px;
+                Text {
+                    text: "CATEGORIES";
+                    color: Theme.ink4;
+                    font-size: 12px;
+                    font-weight: 600;
+                    letter-spacing: 1.7px;
+                    height: 40px;
+                    vertical-alignment: center;
+                }
+
+                ListView {
+                    for c[i] in App.live.cats: CatRow {
+                        text: c.name;
+                        count: c.count;
+                        on: i == App.live.cat;
+                        clicked => {
+                            root.hot-index = 0;
+                            App.pick-cat(Page.live, i);
+                        }
+                    }
+                }
+            }
+
+            Rectangle {
+                // Channel cards, a row per ListView item so long lists stay fast.
+                if App.live.items.length > 0 && App.live-grid: ListView {
+                    y: 40px;
+                    height: parent.height - 40px;
+                    for r in root.grid-rows: Rectangle {
+                        height: root.card-w * 9 / 16 + 92px;
+                        for c in min(root.grid-cols, App.live.items.length - r * root.grid-cols): WideCard {
+                            x: c * (root.card-w + 20px);
+                            y: 0;
+                            width: root.card-w;
+                            item: App.live.items[r * root.grid-cols + c];
+                            selected: r * root.grid-cols + c == root.hot-index;
+                            clicked => {
+                                App.activate(self.item);
+                            }
+                            changed hover => {
+                                if (self.hover) {
+                                    root.hot-index = r * root.grid-cols + c;
+                                }
+                            }
+                        }
+                    }
+                }
+                if App.live.items.length > 0 && !App.live-grid: Rectangle {
+                    // Time ruler and the red now-line across the guide.
+                    Rectangle {
+                        y: 39px;
+                        height: 1px;
+                        background: Theme.line;
+                    }
+
+                    for t[i] in App.guide-times: Text {
+                        private property <length> now-x: root.chan-w + (parent.width - root.chan-w - 14px) * App.guide-now;
+                        x: root.chan-w + (parent.width - root.chan-w) * i / App.guide-times.length;
+                        y: 12px;
+                        // Make room for the red now-pill instead of peeking out from under it.
+                        visible: App.guide-now < 0 || App.guide-now > 1 || self.x + self.preferred-width + 4px < self.now-x - 30px || self.x > self.now-x + 30px;
+                        text: t;
+                        color: Theme.ink4;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                    ListView {
+                        y: 40px;
+                        height: parent.height - 40px;
+                        for it[i] in App.live.items: GuideRow {
+                            item: it;
+                            chan-w: root.chan-w;
+                            sel: i == root.hot-index;
+                            clicked => {
+                                App.activate(it);
+                            }
+                            changed hover => {
+                                if (self.hover) {
+                                    root.hot-index = i;
+                                }
+                            }
+                        }
+                    }
+
+                    if App.guide-now >= 0 && App.guide-now <= 1: Rectangle {
+                        x: root.chan-w + (parent.width - root.chan-w - 14px) * App.guide-now - 1px;
+                        y: 32px;
+                        width: 2px;
+                        height: parent.height - 32px;
+                        background: Theme.red;
+                        Rectangle {
+                            y: -18px;
+                            x: -self.width / 2 + 1px;
+                            width: nt.preferred-width + 12px;
+                            height: 18px;
+                            border-radius: 5px;
+                            background: Theme.red;
+                            nt := Text {
+                                text: App.guide-now-text;
+                                color: #fff;
+                                font-size: 11px;
+                                font-weight: 700;
+                            }
+                        }
+                    }
+                }
+                if App.live.items.length == 0: Notice {
+                    text: App.live.loading ? "Loading channels…" : App.live.error != "" ? App.live.error : App.live.filtered ? "No channels match your country or language filter. Adjust it in Settings." : "No channels in this category.";
+                    error: !App.live.loading && App.live.error != "";
+                }
+            }
+        }
+    }
+}

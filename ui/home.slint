@@ -1,0 +1,175 @@
+import { Theme, Icons } from "theme.slint";
+import { App, Hero, NowInfo, Page, Rail } from "state.slint";
+import { Backdrop, Btn, RoundBtn, Shelf, Notice, Meta } from "kit.slint";
+
+// Eyebrow, title, meta, synopsis and actions over a backdrop.
+export component HeroCopy inherits VerticalLayout {
+    in property <Hero> hero;
+    in property <length> title-size: 72px;
+    in property <string> cta: self.hero.cta;
+    callback act();
+    private property <bool> fav: App.is-fav(root.hero.item.id, App.fav-epoch);
+    // A live channel shows the programme on air, from the guide.
+    private property <NowInfo> now: self.hero.item.kind == 0 ? App.now-on(self.hero.item.id, App.epg-epoch, App.clock) : { progress: -1 };
+    private property <bool> on-air: self.now.progress >= 0;
+    spacing: 0;
+    alignment: end;
+    if root.hero.eyebrow != "": Text {
+        text: root.hero.eyebrow;
+        color: Theme.ink2;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 1.7px;
+    }
+    Text {
+        text: root.on-air ? root.now.title : root.hero.item.title;
+        color: Theme.ink;
+        font-size: root.title-size;
+        font-weight: 700;
+        letter-spacing: root.title-size * -0.035;
+        wrap: word-wrap;
+        overflow: elide;
+        max-height: root.title-size * 2.1;
+    }
+
+    if root.on-air || root.hero.meta != "": VerticalLayout {
+        padding-top: 14px;
+        Meta {
+            text: root.on-air ? root.hero.item.title + "  ·  " + root.now.time + (root.now.left != "" ? "  ·  " + root.now.left : "") : root.hero.meta;
+        }
+    }
+    if (root.on-air ? root.now.desc : root.hero.plot) != "": VerticalLayout {
+        padding-top: 14px;
+        Text {
+            text: root.on-air ? root.now.desc : root.hero.plot;
+            color: #f5f5f7c7;
+            font-size: 16px;
+            wrap: word-wrap;
+            overflow: elide;
+            max-height: 72px;
+        }
+    }
+    HorizontalLayout {
+        padding-top: 26px;
+        spacing: 12px;
+        alignment: start;
+        Btn {
+            text: root.cta;
+            icon: Icons.play;
+            clicked => {
+                root.act();
+            }
+        }
+
+        RoundBtn {
+            size: 48px;
+            icon: root.fav ? Icons.heart-fill : Icons.heart;
+            ink: root.fav ? #ff375f : Theme.ink;
+            label: root.fav ? "Remove from favorites" : "Add to favorites";
+            clicked => {
+                App.toggle-fav(root.hero.item.id);
+            }
+        }
+
+        @children
+    }
+}
+
+component RailView inherits VerticalLayout {
+    in property <Rail> rail;
+    spacing: 14px;
+    HorizontalLayout {
+        Text {
+            text: root.rail.title;
+            color: Theme.ink;
+            font-size: 22px;
+            font-weight: 700;
+            letter-spacing: -0.44px;
+        }
+
+        if root.rail.link != "": Text {
+            text: root.rail.link;
+            color: see-all.has-hover ? #fff : Theme.ink2;
+            font-size: 14px;
+            font-weight: 500;
+            horizontal-alignment: right;
+            vertical-alignment: bottom;
+            see-all := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    App.navigate(root.rail.page);
+                }
+            }
+        }
+    }
+
+    Shelf {
+        items: root.rail.items;
+        posters: root.rail.kind == 1;
+    }
+}
+
+export component HomePage inherits Rectangle {
+    private property <length> hero-h: max(520px, min(680px, self.height * 0.76));
+    if App.ready && !App.has-sources: Rectangle {
+        Backdrop {
+            item: { title: "", tint: #1b1648 };
+        }
+
+        Notice {
+            width: min(560px, parent.width - 96px);
+            title: "Welcome to Play It Up";
+            text: "Add your first source, an Xtream Codes account or an M3U playlist, and start watching. Everything stays on your device.";
+            HorizontalLayout {
+                alignment: center;
+                padding-top: 14px;
+                Btn {
+                    text: "Add a source";
+                    icon: Icons.plus;
+                    clicked => {
+                        App.navigate(Page.settings);
+                    }
+                }
+            }
+        }
+    }
+    if App.has-sources: Flickable {
+        x: 0;
+        y: 0;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: root.width;
+            padding-bottom: 64px;
+            Rectangle {
+                height: App.home-hero.show ? root.hero-h - 84px : 96px;
+                if App.home-hero.show: Backdrop {
+                    y: 0;
+                    height: root.hero-h;
+                    item: App.home-hero.item;
+                }
+                if App.home-hero.show: HeroCopy {
+                    x: Theme.margin;
+                    y: 0;
+                    width: min(600px, root.width * 0.5);
+                    height: root.hero-h - 120px;
+                    hero: App.home-hero;
+                    act => {
+                        App.activate(App.home-hero.item);
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding-left: Theme.margin;
+                padding-right: Theme.margin;
+                spacing: 44px;
+                for rail in App.rails: RailView {
+                    rail: rail;
+                }
+                if App.rails.length == 0: Notice {
+                    text: App.home-note;
+                }
+            }
+        }
+    }
+}

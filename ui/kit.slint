@@ -1,0 +1,841 @@
+import { Theme, Icons } from "theme.slint";
+import { App, Item, NowInfo, Win } from "state.slint";
+
+// Anything clickable: pointer, Enter/Space, a focus ring, and a screen-reader action.
+export component Hit inherits FocusScope {
+    in property <string> label;
+    in property <length> radius;
+    callback clicked();
+    out property <bool> hover: ta.has-hover;
+    out property <bool> down: ta.pressed;
+    focus-on-click: false;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        root.clicked();
+    }
+    key-pressed(e) => {
+        if (e.text == Key.Return || e.text == " ") {
+            root.clicked();
+            return accept;
+        }
+        return reject;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    @children
+
+    if root.has-focus: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.radius + 3px;
+        border-width: 2px;
+        border-color: Theme.ink;
+    }
+}
+
+// White "Play" pill, or a glass one when not primary.
+export component Btn inherits Hit {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> primary: true;
+    in property <bool> danger;
+    label: self.text;
+    height: 48px;
+    radius: self.height / 2;
+    min-width: lay.min-width;
+    preferred-width: lay.preferred-width;
+    horizontal-stretch: 0;
+    Rectangle {
+        border-radius: root.radius;
+        background: root.danger ? (root.hover ? #ff1f3d : Theme.red) : root.primary ? (root.down ? #d2d2d7 : root.hover ? #fff : Theme.ink) : (root.hover ? #ffffff3d : Theme.glass);
+        animate background { duration: 120ms; }
+    }
+
+    lay := HorizontalLayout {
+        padding-left: root.icon.width > 0 ? root.height * 0.45 : root.height * 0.54;
+        padding-right: root.height * 0.54;
+        spacing: 8px;
+        if root.icon.width > 0: VerticalLayout {
+            alignment: center;
+            Image {
+                source: root.icon;
+                colorize: root.primary && !root.danger ? #000 : #fff;
+                width: root.height / 3;
+                height: root.height / 3;
+            }
+        }
+        Text {
+            text: root.text;
+            color: root.primary && !root.danger ? #000 : #fff;
+            font-size: root.height >= 44px ? 16px : 14px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component RoundBtn inherits Hit {
+    in property <image> icon;
+    in property <bool> glass: true;
+    in property <length> size: 40px;
+    in property <length> icon-size: 20px;
+    in property <brush> ink: Theme.ink;
+    in property <brush> fill: Theme.glass;
+    width: self.size;
+    height: self.size;
+    radius: self.size / 2;
+    Rectangle {
+        border-radius: root.size / 2;
+        background: root.glass ? (root.hover ? #ffffff3d : root.fill) : (root.hover ? Theme.wash : transparent);
+        animate background { duration: 120ms; }
+    }
+
+    Image {
+        source: root.icon;
+        colorize: root.ink;
+        width: root.icon-size;
+        height: root.icon-size;
+    }
+}
+
+export component Tab inherits Hit {
+    in property <string> text;
+    in property <bool> on;
+    label: self.text;
+    height: 36px;
+    radius: 18px;
+    min-width: t.preferred-width + 32px;
+    horizontal-stretch: 0;
+    accessible-checkable: true;
+    accessible-checked: self.on;
+    Rectangle {
+        border-radius: 18px;
+        background: root.on ? Theme.glass : root.hover ? Theme.line : transparent;
+        animate background { duration: 120ms; }
+    }
+
+    t := Text {
+        text: root.text;
+        color: root.on || root.hover ? #fff : Theme.ink2;
+        font-size: 14px;
+        font-weight: root.on ? 600 : 500;
+    }
+}
+
+export component Pill inherits Hit {
+    in property <string> text;
+    in property <string> count;
+    in property <bool> on;
+    label: self.count == "" ? self.text : self.text + ", " + self.count;
+    height: 36px;
+    radius: 18px;
+    min-width: row.preferred-width;
+    horizontal-stretch: 0;
+    accessible-checkable: true;
+    accessible-checked: self.on;
+    Rectangle {
+        border-radius: 18px;
+        border-width: root.on ? 0 : 1px;
+        border-color: Theme.glass;
+        background: root.on ? Theme.ink : root.hover ? Theme.line : transparent;
+    }
+
+    row := HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 7px;
+        Text {
+            text: root.text;
+            color: root.on ? #000 : #f5f5f7db;
+            font-size: 14px;
+            font-weight: root.on ? 600 : 500;
+            vertical-alignment: center;
+        }
+
+        if root.count != "": Text {
+            text: root.count;
+            color: root.on ? #0000008c : Theme.ink4;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component Bar inherits Rectangle {
+    in property <float> value;
+    in property <brush> fill: Theme.ink;
+    height: 4px;
+    border-radius: self.height / 2;
+    background: #ffffff47;
+    clip: true;
+    Rectangle {
+        x: 0;
+        width: root.width * max(0, min(1, root.value));
+        height: root.height;
+        border-radius: root.height / 2;
+        background: root.fill;
+    }
+}
+
+export component LiveChip inherits Rectangle {
+    in property <bool> solid;
+    height: 20px;
+    width: lay.preferred-width;
+    border-radius: 5px;
+    background: self.solid ? Theme.red : #0000008c;
+    lay := HorizontalLayout {
+        padding-left: 7px;
+        padding-right: 7px;
+        spacing: 5px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 6px;
+                height: 6px;
+                border-radius: 3px;
+                background: root.solid ? #fff : #ff453a;
+            }
+        }
+
+        Text {
+            text: "LIVE";
+            color: #fff;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.6px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Channel logo on a glass tile, or a monogram plate when there is no logo.
+export component Plate inherits Rectangle {
+    in property <Item> item;
+    in property <length> size: 34px;
+    private property <image> logo: App.image(root.item.art, App.image-epoch);
+    width: self.size;
+    height: self.size;
+    border-radius: self.size * 0.26;
+    background: self.logo.width > 0 ? Theme.wash : Theme.ink;
+    clip: true;
+    if root.logo.width == 0: Text {
+        text: root.item.mono;
+        color: root.item.tint;
+        font-size: root.size * 0.35;
+        font-weight: 800;
+    }
+    if root.logo.width > 0: Image {
+        source: root.logo;
+        width: root.size * 0.8;
+        height: root.size * 0.8;
+        image-fit: contain;
+    }
+}
+
+// Artwork for wide surfaces: a soft blurred wash of the picture with the
+// picture itself centred on top, so logos and posters both fill a 16:9 frame.
+export component Art inherits Rectangle {
+    in property <Item> item;
+    in property <float> scale: 0.62;
+    private property <image> back: App.image(root.item.art == "" ? "" : root.item.art + "#blur", App.image-epoch);
+    private property <image> front: App.image(root.item.art, App.image-epoch);
+    clip: true;
+    background: @linear-gradient(160deg, root.item.tint.darker(0.2) 0%, root.item.tint.darker(0.75) 100%);
+    Image {
+        source: root.back;
+        width: root.width;
+        height: root.height;
+        image-fit: cover;
+        opacity: 0.9;
+    }
+
+    Rectangle {
+        background: #00000047;
+    }
+
+    if root.front.width > 0: Image {
+        source: root.front;
+        width: root.width * root.scale;
+        height: root.height * root.scale;
+        image-fit: contain;
+    }
+    if root.front.width == 0: Text {
+        text: root.item.mono;
+        color: #ffffffd9;
+        font-size: root.height * 0.24;
+        font-weight: 800;
+    }
+}
+
+component HeartBadge inherits Hit {
+    in property <string> id;
+    in property <bool> shown;
+    private property <bool> on: App.is-fav(root.id, App.fav-epoch);
+    label: self.on ? "Remove from favorites" : "Add to favorites";
+    width: 30px;
+    height: 30px;
+    radius: 15px;
+    opacity: self.shown || self.on || self.hover || self.has-focus ? 1 : 0;
+    animate opacity { duration: 120ms; }
+    clicked => {
+        App.toggle-fav(root.id);
+    }
+    Rectangle {
+        border-radius: 15px;
+        background: root.hover ? #000000c0 : #0000008c;
+    }
+
+    Image {
+        source: root.on ? Icons.heart-fill : Icons.heart;
+        colorize: root.on ? #ff375f : #fff;
+        width: 16px;
+        height: 16px;
+    }
+}
+
+component Thumb inherits Rectangle {
+    in property <bool> lit;
+    border-radius: 12px;
+    clip: true;
+    @children
+    Rectangle {
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: root.lit ? #ffffff59 : #ffffff14;
+        background: root.lit ? #ffffff0f : transparent;
+        animate background, border-color { duration: 150ms; }
+    }
+}
+
+// 16:9 card for channels (with what's on now) and the mixed "continue" rail.
+export component WideCard inherits Hit {
+    in property <Item> item;
+    in property <bool> selected;
+    private property <NowInfo> now: App.now-on(root.item.id, App.epg-epoch, App.clock);
+    private property <bool> live: root.item.kind == 0;
+    private property <bool> on-air: self.live && self.now.progress >= 0;
+    label: self.item.title;
+    radius: 12px;
+    VerticalLayout {
+        spacing: 0;
+        alignment: start;
+        Thumb {
+            height: root.width * 9 / 16;
+            lit: root.hover || root.selected;
+            Art {
+                item: root.item;
+                scale: root.live ? 0.5 : 0.78;
+            }
+
+            if root.live: LiveChip {
+                x: parent.width - self.width - 10px;
+                y: 10px;
+            }
+        }
+
+        Rectangle {
+            height: 10px;
+        }
+
+        Text {
+            text: root.on-air ? root.now.title : root.item.title;
+            color: Theme.ink;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.on-air ? root.item.title + " · " + root.now.left : root.item.sub;
+            color: Theme.ink3;
+            font-size: 12px;
+            overflow: elide;
+        }
+
+        if root.on-air: VerticalLayout {
+            padding-top: 8px;
+            Bar {
+                height: 3px;
+                background: Theme.glass;
+                value: root.now.progress;
+            }
+        }
+    }
+
+    HeartBadge {
+        id: root.item.id;
+        shown: root.hover;
+        x: root.width - self.width - 10px;
+        y: root.width * 9 / 16 - self.height - 10px;
+    }
+}
+
+export component PosterCard inherits Hit {
+    in property <Item> item;
+    private property <image> img: App.image(root.item.art, App.image-epoch);
+    label: self.item.title;
+    radius: 12px;
+    VerticalLayout {
+        spacing: 0;
+        alignment: start;
+        Thumb {
+            height: root.width * 1.5;
+            lit: root.hover;
+            background: @linear-gradient(180deg, root.item.tint.darker(0.1) 0%, root.item.tint.darker(0.7) 100%);
+            if root.img.width == 0: Text {
+                x: 12px;
+                y: 14px;
+                width: parent.width - 24px;
+                text: root.item.title;
+                wrap: word-wrap;
+                color: #fff;
+                font-size: 16px;
+                font-weight: 800;
+                letter-spacing: -0.3px;
+            }
+            Image {
+                source: root.img;
+                width: parent.width;
+                height: parent.height;
+                image-fit: cover;
+            }
+
+            if root.item.rating != "": Rectangle {
+                x: 8px;
+                y: 8px;
+                height: 22px;
+                width: r.preferred-width + 14px;
+                border-radius: 6px;
+                background: #0000008c;
+                r := Text {
+                    text: "★ " + root.item.rating;
+                    color: #fff;
+                    font-size: 11px;
+                    font-weight: 700;
+                }
+            }
+        }
+
+        Rectangle {
+            height: 10px;
+        }
+
+        Text {
+            text: root.item.title;
+            color: Theme.ink;
+            font-size: 14px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.item.sub;
+            color: Theme.ink3;
+            font-size: 13px;
+            overflow: elide;
+        }
+    }
+
+    HeartBadge {
+        id: root.item.id;
+        shown: root.hover;
+        x: root.width - self.width - 8px;
+        y: 8px;
+    }
+}
+
+// Cards laid out in rows without a scroller of their own (short lists).
+export component CardGrid inherits Rectangle {
+    in property <[Item]> items;
+    in property <bool> posters;
+    in property <length> min-card: self.posters ? 150px : 250px;
+    private property <length> gap: 20px;
+    private property <int> cols: max(2, floor((self.width + self.gap) / (self.min-card + self.gap)));
+    private property <length> cw: (self.width - (self.cols - 1) * self.gap) / self.cols;
+    private property <length> ch: self.posters ? self.cw * 1.5 + 56px : self.cw * 9 / 16 + 64px;
+    height: ceil(self.items.length / self.cols) * (self.ch + 28px);
+    for it[i] in root.items: Rectangle {
+        x: mod(i, root.cols) * (root.cw + root.gap);
+        y: floor(i / root.cols) * (root.ch + 28px);
+        width: root.cw;
+        height: root.ch;
+        if root.posters: PosterCard {
+            width: parent.width;
+            y: 0;
+            item: it;
+            clicked => {
+                App.activate(it);
+            }
+        }
+        if !root.posters: WideCard {
+            width: parent.width;
+            y: 0;
+            item: it;
+            clicked => {
+                App.activate(it);
+            }
+        }
+    }
+}
+
+// A horizontal shelf that pages with arrow buttons instead of nested scrolling.
+export component Shelf inherits Rectangle {
+    in property <[Item]> items;
+    in property <bool> posters;
+    private property <length> gap: 20px;
+    private property <int> per: max(2, floor((self.width + self.gap) / ((self.posters ? 150px : 260px) + self.gap)));
+    private property <length> cw: (self.width - (self.per - 1) * self.gap) / self.per;
+    private property <int> first: 0;
+    height: self.posters ? self.cw * 1.5 + 56px : self.cw * 9 / 16 + 64px;
+    Rectangle {
+        x: -3px;
+        width: root.width + 6px;
+        clip: true;
+        for it[i] in root.items: Rectangle {
+            x: 3px + (i - root.first) * (root.cw + root.gap);
+            animate x {
+                duration: 320ms;
+                easing: ease-out;
+            }
+            y: 3px;
+            width: root.cw;
+            height: root.height - 3px;
+            if root.posters: PosterCard {
+                width: parent.width;
+                y: 0;
+                item: it;
+                clicked => {
+                    App.activate(it);
+                }
+            }
+            if !root.posters: WideCard {
+                width: parent.width;
+                y: 0;
+                item: it;
+                clicked => {
+                    App.activate(it);
+                }
+            }
+        }
+    }
+
+    if root.first > 0: RoundBtn {
+        x: -20px;
+        y: (root.posters ? root.cw * 1.5 : root.cw * 9 / 16) / 2 - 20px;
+        icon: Icons.back;
+        label: "Previous";
+        fill: #000000b0;
+        clicked => {
+            root.first = max(0, root.first - root.per);
+        }
+    }
+    if root.first + root.per < root.items.length: RoundBtn {
+        x: root.width - 20px;
+        y: (root.posters ? root.cw * 1.5 : root.cw * 9 / 16) / 2 - 20px;
+        icon: Icons.right;
+        label: "Next";
+        fill: #000000b0;
+        clicked => {
+            root.first = min(root.items.length - root.per, root.first + root.per);
+        }
+    }
+}
+
+export component Field inherits VerticalLayout {
+    in property <string> label;
+    in property <string> placeholder;
+    in-out property <string> text;
+    in property <bool> password;
+    callback accepted(string);
+    callback edited(string);
+    callback done(string);
+    spacing: 6px;
+    if root.label != "": Text {
+        text: root.label;
+        color: Theme.ink2;
+        font-size: 13px;
+        font-weight: 600;
+    }
+    Rectangle {
+        height: 40px;
+        border-radius: 10px;
+        background: Theme.line;
+        border-width: 1px;
+        border-color: input.has-focus ? #ffffff80 : Theme.line;
+        input := TextInput {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            vertical-alignment: center;
+            color: Theme.ink;
+            font-size: 14px;
+            single-line: true;
+            input-type: root.password ? InputType.password : InputType.text;
+            text <=> root.text;
+            accessible-label: root.label != "" ? root.label : root.placeholder;
+            accepted => {
+                root.accepted(self.text);
+            }
+            edited => {
+                root.edited(self.text);
+            }
+            changed has-focus => {
+                if (!self.has-focus) {
+                    root.done(self.text);
+                }
+            }
+        }
+
+        if input.text == "": Text {
+            x: 12px;
+            text: root.placeholder;
+            color: #f5f5f766;
+            font-size: 14px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Drag or use the arrow keys; `changed` fires while dragging, `committed` on release.
+export component Slider inherits FocusScope {
+    in property <float> value;
+    in property <float> maximum: 100;
+    in property <string> label;
+    callback changed(float);
+    callback committed(float);
+    private property <bool> dragging;
+    private property <float> drag-value;
+    private property <float> shown: self.dragging ? self.drag-value : self.value;
+    height: 20px;
+    focus-on-click: false;
+    accessible-role: slider;
+    accessible-label: self.label;
+    accessible-value: round(self.shown);
+    accessible-value-minimum: 0;
+    accessible-value-maximum: self.maximum;
+    accessible-action-increment => {
+        root.changed(min(root.maximum, root.value + root.maximum / 20));
+        root.committed(min(root.maximum, root.value + root.maximum / 20));
+    }
+    accessible-action-decrement => {
+        root.changed(max(0, root.value - root.maximum / 20));
+        root.committed(max(0, root.value - root.maximum / 20));
+    }
+    key-pressed(e) => {
+        if (e.text == Key.RightArrow) {
+            self.accessible-action-increment();
+            return accept;
+        }
+        if (e.text == Key.LeftArrow) {
+            self.accessible-action-decrement();
+            return accept;
+        }
+        return reject;
+    }
+    function at(x: length) -> float {
+        return max(0, min(root.maximum, x / root.width * root.maximum));
+    }
+    Bar {
+        width: root.width;
+        value: root.shown / root.maximum;
+    }
+
+    Rectangle {
+        x: (root.width - 14px) * root.shown / root.maximum;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Theme.ink;
+        opacity: ta.has-hover || root.dragging || root.has-focus ? 1 : 0;
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.dragging = true;
+                root.drag-value = root.at(self.mouse-x);
+                root.changed(root.drag-value);
+            }
+            if (e.kind == PointerEventKind.up && root.dragging) {
+                root.dragging = false;
+                root.committed(root.drag-value);
+            }
+        }
+        moved => {
+            if (root.dragging) {
+                root.drag-value = root.at(self.mouse-x);
+                root.changed(root.drag-value);
+            }
+        }
+    }
+
+    if root.has-focus: Rectangle {
+        x: -4px;
+        y: -4px;
+        width: root.width + 8px;
+        height: root.height + 8px;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: Theme.ink;
+    }
+}
+
+export component Segmented inherits HorizontalLayout {
+    in property <[string]> options;
+    in property <int> selected;
+    callback picked(int);
+    spacing: 6px;
+    alignment: start;
+    for o[i] in root.options: Pill {
+        text: o;
+        on: i == root.selected;
+        clicked => {
+            root.picked(i);
+        }
+    }
+}
+
+// Centered empty/error state.
+export component Notice inherits VerticalLayout {
+    in property <string> title;
+    in property <string> text;
+    in property <bool> error;
+    alignment: center;
+    spacing: 10px;
+    if root.title != "": Text {
+        text: root.title;
+        color: Theme.ink;
+        font-size: 28px;
+        font-weight: 700;
+        horizontal-alignment: center;
+    }
+    Text {
+        text: root.text;
+        color: root.error ? #ff6961 : Theme.ink2;
+        font-size: 15px;
+        wrap: word-wrap;
+        horizontal-alignment: center;
+    }
+    @children
+}
+
+// The big image area behind a hero: blurred wash, crisp poster at the right, and shades for legibility.
+export component Backdrop inherits Rectangle {
+    in property <Item> item;
+    in property <bool> poster: self.item.kind != 0;
+    private property <image> back: App.image(root.item.art == "" ? "" : root.item.art + "#blur", App.image-epoch);
+    private property <image> front: App.image(root.item.art, App.image-epoch);
+    clip: true;
+    background: @linear-gradient(160deg, root.item.tint.darker(0.3) 0%, #000 100%);
+    Image {
+        source: root.back;
+        width: root.width;
+        height: root.height;
+        image-fit: cover;
+        opacity: root.poster ? 1 : 0.45;
+    }
+
+    if root.front.width > 0 && root.poster: Rectangle {
+        height: min(root.height * 0.66, 520px);
+        width: self.height * 2 / 3;
+        x: root.width - Theme.margin - self.width;
+        y: (root.height - self.height) / 2 - 20px;
+        border-radius: 14px;
+        background: #000;
+        drop-shadow-blur: 48px;
+        drop-shadow-color: #000000b3;
+        clip: true;
+        Image {
+            source: root.front;
+            width: parent.width;
+            height: parent.height;
+            image-fit: cover;
+        }
+    }
+    if root.front.width > 0 && !root.poster: Rectangle {
+        width: min(root.width * 0.16, 220px, root.height - 140px);
+        height: self.width;
+        x: root.width - Theme.margin - self.width - 60px;
+        y: 72px + (root.height - 72px - self.height) / 2;
+        Image {
+            source: root.front;
+            width: parent.width;
+            height: parent.height;
+            image-fit: contain;
+        }
+    }
+    Rectangle {
+        background: @linear-gradient(90deg, #000000d9 0%, #00000066 42%, #00000000 70%);
+    }
+
+    Rectangle {
+        background: @linear-gradient(180deg, #000000a6 0%, #00000000 18%, #00000000 55%, #000 100%);
+    }
+}
+
+export component Meta inherits HorizontalLayout {
+    in property <string> text;
+    in property <length> size: 14px;
+    Text {
+        text: root.text;
+        color: #f5f5f7c7;
+        font-size: root.size;
+        overflow: elide;
+    }
+}
+
+component CaptionBtn inherits Hit {
+    in property <image> icon;
+    in property <bool> danger;
+    width: 46px;
+    height: 32px;
+    Rectangle {
+        background: root.hover ? (root.danger ? #c42b1c : Theme.wash) : transparent;
+    }
+
+    Image {
+        source: root.icon;
+        colorize: Theme.ink;
+        width: 10px;
+        height: 10px;
+    }
+}
+
+// Minimize, maximize and close for the frameless window on Windows.
+export component CaptionButtons inherits HorizontalLayout {
+    width: 138px;
+    height: 32px;
+    CaptionBtn {
+        icon: Icons.win-min;
+        label: "Minimize";
+        clicked => {
+            Win.minimized = true;
+        }
+    }
+
+    CaptionBtn {
+        icon: Win.maximized ? Icons.win-restore : Icons.win-max;
+        label: Win.maximized ? "Restore" : "Maximize";
+        clicked => {
+            Win.maximized = !Win.maximized;
+        }
+    }
+
+    CaptionBtn {
+        icon: Icons.win-close;
+        danger: true;
+        label: "Close";
+        clicked => {
+            Win.close();
+        }
+    }
+}

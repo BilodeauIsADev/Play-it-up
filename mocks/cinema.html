@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Play It Up — Cinema mock</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400..800&display=swap" rel="stylesheet">
+<style>
+  html, body { margin: 0; }
+  #stage { width: 1440px; }
+  .lbl { margin: 0 0 20px; font: 600 26px/1.2 Inter, system-ui, sans-serif; color: var(--foreground, #1d1d1f); }
+  .lbl + .win { margin-bottom: 96px; }
+
+  .win { position: relative; width: 1440px; background: #000; color: #f5f5f7; border-radius: 16px; overflow: hidden;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", Inter, system-ui, sans-serif; letter-spacing: -0.011em;
+    box-shadow: 0 0 0 1px rgba(127,127,127,0.3); }
+  .win button { font: inherit; color: inherit; cursor: pointer; }
+  .win a { color: inherit; text-decoration: none; }
+  svg { display: block; }
+
+  /* top bar */
+  .top { position: absolute; inset: 0 0 auto; height: 72px; z-index: 5; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; }
+  .brand { display: flex; align-items: center; gap: 10px; width: 260px; font-size: 15px; font-weight: 600; }
+  .tabs { display: flex; gap: 4px; }
+  .tab { height: 36px; padding: 0 16px; border: 0; border-radius: 18px; background: none; color: rgba(245,245,247,0.72) !important; font-size: 14px !important; font-weight: 500 !important; }
+  .tab.on { background: rgba(255,255,255,0.16); color: #fff !important; font-weight: 600 !important; }
+  .tools { display: flex; justify-content: flex-end; gap: 6px; width: 260px; }
+  .ib { width: 40px; height: 40px; border: 0; border-radius: 20px; background: none; display: grid; place-items: center; }
+  .glass { background: rgba(255,255,255,0.16); backdrop-filter: blur(20px) saturate(1.4); }
+
+  /* buttons + text */
+  .btn { height: 48px; padding: 0 26px 0 22px; border: 0; border-radius: 24px; background: #f5f5f7; color: #000 !important; font-size: 16px !important; font-weight: 600 !important; display: inline-flex; align-items: center; gap: 8px; }
+  .eyebrow { font-size: 12px; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: rgba(245,245,247,0.72); }
+  .h-xl { margin: 12px 0 0; font-size: 72px; line-height: 0.98; font-weight: 700; letter-spacing: -0.035em; }
+  .meta { margin-top: 16px; display: flex; align-items: center; gap: 10px; font-size: 14px; color: rgba(245,245,247,0.78); }
+  .chip { padding: 1px 6px; border: 1px solid rgba(245,245,247,0.5); border-radius: 4px; font-size: 11px; font-weight: 700; }
+  .syn { margin: 14px 0 0; font-size: 16px; line-height: 1.5; color: rgba(245,245,247,0.78); }
+  .actions { display: flex; align-items: center; gap: 12px; margin-top: 26px; }
+  .t1 { margin-top: 10px; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .t2 { margin-top: 2px; font-size: 13px; color: rgba(245,245,247,0.62); }
+  .t3 { margin-top: 6px; font-size: 13px; line-height: 1.45; color: rgba(245,245,247,0.62); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+  /* hero */
+  .hero { position: relative; }
+  .shade-l { position: absolute; inset: 0; background: linear-gradient(90deg, rgba(0,0,0,0.8), rgba(0,0,0,0.35) 42%, rgba(0,0,0,0) 66%); }
+  .shade-b { position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,0.6), rgba(0,0,0,0) 16%, rgba(0,0,0,0) 56%, #000); }
+  .hero-copy { position: absolute; left: 72px; bottom: 120px; width: 580px; }
+
+  /* drawn art */
+  .art { position: absolute; inset: 0; overflow: hidden; }
+  .orb { position: absolute; aspect-ratio: 1; border-radius: 50%; transform: translate(-50%, -50%); }
+  .land { position: absolute; inset: 0; }
+  .pl { position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: rgba(255,255,255,0.35); }
+  .pc { position: absolute; left: 50%; top: 50%; width: 16%; aspect-ratio: 1; border: 2px solid rgba(255,255,255,0.35); border-radius: 50%; transform: translate(-50%, -50%); }
+  .flood { position: absolute; top: -30%; width: 45%; aspect-ratio: 4 / 3; border-radius: 50%; background: radial-gradient(closest-side, rgba(255,255,240,0.32), rgba(255,255,240,0)); }
+
+  /* sections + cards */
+  .body { position: relative; padding: 0 72px 64px; display: flex; flex-direction: column; gap: 44px; }
+  .sh { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 14px; }
+  .sh h2 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+  .sh a { font-size: 14px; font-weight: 500; color: rgba(245,245,247,0.72); }
+  .g { display: grid; gap: 20px; }
+  .thumb { position: relative; aspect-ratio: 16 / 9; border-radius: 14px; overflow: hidden; }
+  .thumb::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px rgba(255,255,255,0.08); pointer-events: none; }
+  .poster { aspect-ratio: 2 / 3; border-radius: 12px; }
+  .ptitle { position: absolute; left: 12px; right: 12px; top: 14px; font-size: 16px; line-height: 1.05; font-weight: 800; letter-spacing: -0.02em; text-transform: uppercase; }
+  .bar { height: 4px; border-radius: 2px; background: rgba(255,255,255,0.28); overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 2px; background: #f5f5f7; }
+  .on-thumb { position: absolute; left: 14px; right: 14px; bottom: 14px; }
+  .plate { width: 34px; height: 34px; flex-shrink: 0; border-radius: 9px; background: #f5f5f7; display: grid; place-items: center; font-size: 12px; font-weight: 800; letter-spacing: -0.02em; }
+  .tl-pos { position: absolute; left: 10px; top: 10px; }
+  .tr-pos { position: absolute; right: 10px; top: 10px; }
+  .live { height: 20px; padding: 0 7px; border-radius: 5px; background: rgba(0,0,0,0.55); display: inline-flex; align-items: center; gap: 5px; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; color: #fff; }
+  .live::before { content: ""; width: 6px; height: 6px; border-radius: 3px; background: var(--dot, #ff453a); }
+  .badge { width: 26px; height: 26px; border-radius: 13px; background: rgba(0,0,0,0.55); display: grid; place-items: center; }
+  .pills { display: flex; flex-wrap: wrap; gap: 8px; }
+  .pill { height: 36px; padding: 0 16px; border: 1px solid rgba(255,255,255,0.16); border-radius: 18px; background: none; font-size: 14px !important; font-weight: 500 !important; color: rgba(245,245,247,0.86) !important; display: inline-flex; align-items: center; gap: 6px; }
+  .pill.on { background: #f5f5f7; border-color: #f5f5f7; color: #000 !important; font-weight: 600 !important; }
+
+  /* live guide */
+  .guide { display: flex; gap: 32px; padding: 12px 40px 56px; }
+  .cats { width: 220px; flex-shrink: 0; display: flex; flex-direction: column; gap: 2px; }
+  .cats h3 { margin: 6px 14px 10px; font-size: 12px; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: rgba(245,245,247,0.6); }
+  .cat { height: 40px; padding: 0 14px; border: 0; border-radius: 10px; background: none; display: flex; align-items: center; justify-content: space-between; font-size: 14px !important; font-weight: 500 !important; color: rgba(245,245,247,0.78) !important; }
+  .cat.on { background: rgba(255,255,255,0.12); color: #fff !important; font-weight: 600 !important; }
+  .cat span { font-size: 12px; font-weight: 500; color: rgba(245,245,247,0.6); font-variant-numeric: tabular-nums; }
+  .epg { position: relative; flex: 1; min-width: 0; }
+  .times, .grow { display: flex; }
+  .times { height: 40px; border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 12px; font-weight: 600; color: rgba(245,245,247,0.6); font-variant-numeric: tabular-nums; }
+  .grow { height: 72px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  .ch { width: 220px; flex-shrink: 0; display: flex; align-items: center; gap: 12px; }
+  .ch .num { width: 28px; font-size: 12px; color: rgba(245,245,247,0.6); font-variant-numeric: tabular-nums; text-align: right; }
+  .ch b { font-size: 14px; font-weight: 600; }
+  .tl { position: relative; flex: 1; }
+  .times .tl span { position: absolute; top: 13px; }
+  .prog { position: absolute; top: 9px; bottom: 9px; box-sizing: border-box; padding: 0 12px; border-radius: 10px; background: rgba(255,255,255,0.06); overflow: hidden; display: flex; flex-direction: column; justify-content: center; white-space: nowrap; font-size: 13px; font-weight: 600; color: rgba(245,245,247,0.86); }
+  .prog small { position: relative; font-size: 11px; font-weight: 500; color: rgba(245,245,247,0.6); }
+  .prog span { position: relative; overflow: hidden; text-overflow: ellipsis; }
+  .prog.now { background: rgba(255,255,255,0.14); color: #fff; }
+  .prog .past { position: absolute; inset: 0 auto 0 0; background: rgba(255,255,255,0.08); }
+  .prog.sel { background: #f5f5f7; color: #000; }
+  .prog.sel small { color: rgba(0,0,0,0.62); }
+  .prog.sel .past { background: rgba(0,0,0,0.08); }
+  .nowline { position: absolute; top: 32px; bottom: 0; width: 2px; margin-left: -1px; background: #d70015; z-index: 2; }
+  .nowline::before { content: "20:47"; position: absolute; top: -2px; left: 50%; transform: translate(-50%, -100%); padding: 2px 6px; border-radius: 5px; background: #d70015; color: #fff; font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+  /* player */
+  .player { height: 900px; }
+  .ctrl { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; }
+  .round { border: 0; border-radius: 50%; display: grid; place-items: center; }
+</style>
+</head>
+<body>
+<div id="stage">
+
+  <p class="lbl">01 · Home</p>
+  <section class="win" id="home">
+    <div class="hero" style="height: 680px">
+      <svg viewBox="0 0 1440 680" preserveAspectRatio="xMidYMid slice" style="position: absolute; inset: 0; width: 100%; height: 100%" aria-hidden="true">
+        <defs>
+          <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#05071a"/><stop offset=".5" stop-color="#1b1648"/><stop offset=".82" stop-color="#57306f"/><stop offset="1" stop-color="#c7707a"/></linearGradient>
+          <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a1a4a"/><stop offset="1" stop-color="#03030a"/></linearGradient>
+          <radialGradient id="glow"><stop offset="0" stop-color="#f6e7d0" stop-opacity=".55"/><stop offset="1" stop-color="#f6e7d0" stop-opacity="0"/></radialGradient>
+        </defs>
+        <rect width="1440" height="460" fill="url(#sky)"/>
+        <circle cx="1080" cy="180" r="240" fill="url(#glow)"/>
+        <circle cx="1080" cy="180" r="56" fill="#f6ead8"/>
+        <g fill="#fff" opacity=".7"><circle cx="820" cy="70" r="1.4"/><circle cx="1290" cy="96" r="1.2"/><circle cx="940" cy="140" r="1"/><circle cx="1360" cy="230" r="1.4"/><circle cx="700" cy="160" r="1"/></g>
+        <path d="M0 420 C180 380 320 400 460 412 C640 428 760 370 940 392 C1120 414 1260 380 1440 404 V460 H0Z" fill="#2a1d4c"/>
+        <path d="M0 440 C220 420 420 446 640 438 C900 428 1160 452 1440 434 V460 H0Z" fill="#170f30"/>
+        <rect y="460" width="1440" height="220" fill="url(#sea)"/>
+        <g fill="#f6ead8"><rect x="1020" y="472" width="120" height="3" rx="1.5" opacity=".55"/><rect x="1036" y="490" width="88" height="3" rx="1.5" opacity=".4"/><rect x="1050" y="510" width="60" height="2" rx="1" opacity=".3"/><rect x="1060" y="532" width="40" height="2" rx="1" opacity=".2"/></g>
+        <g transform="translate(760 416)"><path d="M0 30 L190 30 L176 46 L14 46Z" fill="#0b0818"/><rect x="40" y="10" width="104" height="20" rx="2" fill="#0b0818"/><rect x="70" y="0" width="34" height="12" rx="2" fill="#0b0818"/><g fill="#ffcf7a"><rect x="50" y="17" width="8" height="5" rx="1"/><rect x="64" y="17" width="8" height="5" rx="1"/><rect x="78" y="17" width="8" height="5" rx="1"/><rect x="92" y="17" width="8" height="5" rx="1"/><rect x="106" y="17" width="8" height="5" rx="1"/><rect x="120" y="17" width="8" height="5" rx="1"/></g></g>
+        <g fill="#ffcf7a" opacity=".35"><rect x="806" y="472" width="92" height="2" rx="1"/><rect x="822" y="486" width="60" height="2" rx="1"/></g>
+      </svg>
+      <div class="shade-l"></div><div class="shade-b"></div>
+      <div data-top="Home"></div>
+      <div class="hero-copy">
+        <div class="eyebrow">New on your playlist</div>
+        <h1 class="h-xl">Night Ferry</h1>
+        <div class="meta"><span>2024</span><span>·</span><span>Drama</span><span>·</span><span>1 h 52 min</span><span class="chip">4K</span><span class="chip">HDR</span></div>
+        <p class="syn">A harbour pilot takes one last crossing before the line shuts down, and finds a stranger aboard who knows exactly where the boat is going.</p>
+        <div class="actions"><button class="btn" data-i="play">Play</button><button class="ib glass" style="width: 48px; height: 48px; border-radius: 24px" aria-label="Add to favorites" data-i="plus"></button></div>
+      </div>
+      <div style="position: absolute; right: 72px; bottom: 134px; display: flex; gap: 6px" aria-hidden="true"><i style="width: 22px; height: 6px; border-radius: 3px; background: #f5f5f7"></i><i style="width: 6px; height: 6px; border-radius: 3px; background: rgba(245,245,247,0.4)"></i><i style="width: 6px; height: 6px; border-radius: 3px; background: rgba(245,245,247,0.4)"></i><i style="width: 6px; height: 6px; border-radius: 3px; background: rgba(245,245,247,0.4)"></i></div>
+    </div>
+    <div class="body" style="margin-top: -84px">
+      <section><div class="sh"><h2>Continue Watching</h2><a href="#">See all</a></div><div class="g" style="grid-template-columns: repeat(4, minmax(0, 1fr))" data-list="resume"></div></section>
+      <section><div class="sh"><h2>On Now</h2><a href="#live">Open guide</a></div><div class="g" style="grid-template-columns: repeat(5, minmax(0, 1fr))" data-list="onnow"></div></section>
+      <section><div class="sh"><h2>Top Movies</h2><a href="#movies">See all</a></div><div class="g" style="grid-template-columns: repeat(8, minmax(0, 1fr))" data-list="top"></div></section>
+    </div>
+  </section>
+
+  <p class="lbl">02 · Live TV guide</p>
+  <section class="win" id="live">
+    <div class="hero" style="height: 460px">
+      <div data-art="pitch"></div>
+      <div class="shade-l"></div><div class="shade-b"></div>
+      <div data-top="Live TV"></div>
+      <div class="hero-copy" style="bottom: 64px; width: 640px">
+        <div style="display: flex; align-items: center; gap: 10px"><span class="plate" style="color: #0a7a3d">AS1</span><span style="font-size: 14px; font-weight: 600">Arena Sports 1</span><span class="live">LIVE</span></div>
+        <h1 class="h-xl" style="margin-top: 16px; font-size: 52px">Harbor City vs Northgate</h1>
+        <div class="meta"><span>Premier Division</span><span>·</span><span>20:00 – 21:00</span><span>·</span><span>2nd half, 67′</span></div>
+        <div style="margin-top: 14px; width: 360px" class="bar"><i style="width: 78%"></i></div>
+        <div class="actions"><button class="btn" data-i="play">Watch Live</button><button class="ib glass" style="width: 48px; height: 48px; border-radius: 24px" aria-label="Add to favorites" data-i="heart"></button></div>
+      </div>
+    </div>
+    <div class="guide">
+      <nav class="cats" aria-label="Categories" data-list="cats"></nav>
+      <div class="epg" data-list="epg"></div>
+    </div>
+  </section>
+
+  <p class="lbl">03 · Movies</p>
+  <section class="win" id="movies">
+    <div class="hero" style="height: 560px">
+      <div data-art="orbit"></div>
+      <div class="shade-l"></div><div class="shade-b"></div>
+      <div data-top="Movies"></div>
+      <div class="hero-copy" style="bottom: 110px">
+        <div class="eyebrow">Featured</div>
+        <h1 class="h-xl">Orbit Lane</h1>
+        <div class="meta"><span>2024</span><span>·</span><span>Sci-fi</span><span>·</span><span>2 h 04 min</span><span class="chip">4K</span></div>
+        <div class="actions"><button class="btn" data-i="play">Play</button><button class="ib glass" style="width: 48px; height: 48px; border-radius: 24px" aria-label="Add to favorites" data-i="plus"></button></div>
+      </div>
+    </div>
+    <div class="body" style="margin-top: -60px; gap: 32px">
+      <div style="display: flex; justify-content: space-between; gap: 24px">
+        <div class="pills" data-list="genres"></div>
+        <div class="pills" style="flex-wrap: nowrap">
+          <button class="pill">Country: All <span data-i="down"></span></button>
+          <button class="pill">Language: English <span data-i="down"></span></button>
+          <button class="pill">Recently added <span data-i="down"></span></button>
+        </div>
+      </div>
+      <section><div class="sh"><h2>Recently Added</h2></div><div class="g" style="grid-template-columns: repeat(8, minmax(0, 1fr)); row-gap: 28px" data-list="grid"></div></section>
+    </div>
+  </section>
+
+  <p class="lbl">04 · Show detail</p>
+  <section class="win" id="show">
+    <div class="hero" style="height: 640px">
+      <div data-art="glass"></div>
+      <div class="shade-l"></div><div class="shade-b"></div>
+      <div data-top="TV Shows"></div>
+      <div class="hero-copy" style="bottom: 130px">
+        <div class="eyebrow">Series</div>
+        <h1 class="h-xl">Glasshouse</h1>
+        <div class="meta"><span>2022 – 2024</span><span>·</span><span>Thriller</span><span>·</span><span>3 seasons</span><span class="chip">HD</span></div>
+        <p class="syn">An architect moves her family into the glass house she designed, then notices the neighbours can see everything, and so can someone else.</p>
+        <div class="actions">
+          <button class="btn" data-i="play">Resume S2 · E4</button>
+          <button class="ib glass" style="width: 48px; height: 48px; border-radius: 24px" aria-label="Add to favorites" data-i="heart"></button>
+          <span style="font-size: 13px; color: rgba(245,245,247,0.72)">18 min left</span>
+        </div>
+      </div>
+    </div>
+    <div class="body" style="margin-top: -90px; gap: 20px">
+      <div class="tabs"><button class="tab">Season 1</button><button class="tab on">Season 2</button><button class="tab">Season 3</button></div>
+      <div class="g" style="grid-template-columns: repeat(4, minmax(0, 1fr))" data-list="eps"></div>
+    </div>
+  </section>
+
+  <p class="lbl">05 · Player (live, channel strip open)</p>
+  <section class="win player" id="player">
+    <div data-art="pitch"></div>
+    <div style="position: absolute; inset: 0; background: linear-gradient(180deg, rgba(0,0,0,0.7), rgba(0,0,0,0) 20%, rgba(0,0,0,0) 40%, rgba(0,0,0,0.88) 100%)"></div>
+    <div style="position: absolute; left: 32px; right: 32px; top: 24px; display: flex; align-items: center; justify-content: space-between">
+      <div style="display: flex; align-items: center; gap: 14px">
+        <button class="ib glass" aria-label="Back" data-i="back"></button>
+        <span class="plate" style="color: #0a7a3d">AS1</span>
+        <div><div style="font-size: 16px; font-weight: 600">Harbor City vs Northgate</div><div style="font-size: 13px; color: rgba(245,245,247,0.72)">Arena Sports 1 · Premier Division</div></div>
+      </div>
+      <div style="display: flex; gap: 10px">
+        <button class="ib glass" aria-label="Subtitles" data-i="cc"></button>
+        <button class="ib glass" aria-label="Audio track" data-i="audio"></button>
+        <button class="ib glass" aria-label="Picture in picture" data-i="pip"></button>
+      </div>
+    </div>
+    <div style="position: absolute; left: 48px; right: 48px; bottom: 32px">
+      <div style="font-size: 13px; font-weight: 600; letter-spacing: 0.14em; text-transform: uppercase; color: rgba(245,245,247,0.72); margin-bottom: 12px">On other channels</div>
+      <div class="g" style="grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px" data-list="strip"></div>
+      <div style="margin-top: 28px; display: flex; align-items: center; gap: 14px; font-size: 12px; font-variant-numeric: tabular-nums; color: rgba(245,245,247,0.72)">
+        <span class="live" style="background: #d70015; --dot: #fff">LIVE</span><span>20:00</span>
+        <div class="bar" style="flex: 1; height: 5px"><i style="width: 78%"></i></div><span>21:00</span>
+      </div>
+      <div class="ctrl" style="margin-top: 18px">
+        <div style="display: flex; align-items: center; gap: 10px"><span data-i="vol"></span><div class="bar" style="width: 110px"><i style="width: 65%"></i></div></div>
+        <div style="display: flex; align-items: center; gap: 28px">
+          <button class="ib" aria-label="Previous channel" data-i="prev"></button>
+          <button class="round" style="width: 64px; height: 64px; background: #f5f5f7; color: #000" aria-label="Pause" data-i="pause"></button>
+          <button class="ib" aria-label="Next channel" data-i="next"></button>
+        </div>
+        <div style="display: flex; justify-content: flex-end; gap: 6px"><button class="ib" aria-label="Channel list" data-i="list"></button><button class="ib" aria-label="Full screen" data-i="full"></button></div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script>
+// shortcut: mock content is generated here to keep the file small; real data comes from the store.
+const svg = (d, w = 19, extra = '') => `<svg width="${w}" height="${w}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" ${extra}>${d}</svg>`;
+const I = {
+  play: `<svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4.5v15a1 1 0 0 0 1.5.86l12.5-7.5a1 1 0 0 0 0-1.72L8.5 3.64A1 1 0 0 0 7 4.5z" fill="currentColor"/></svg>`,
+  pause: `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4.5" width="4" height="15" rx="1.2"/><rect x="14" y="4.5" width="4" height="15" rx="1.2"/></svg>`,
+  plus: svg('<path d="M12 5v14M5 12h14"/>', 20),
+  heart: svg('<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>', 20),
+  search: svg('<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>'),
+  sliders: svg('<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>'),
+  down: svg('<path d="m6 9 6 6 6-6"/>', 14),
+  back: svg('<path d="m15 6-6 6 6 6"/>', 20),
+  check: svg('<path d="m5 12 5 5 9-10"/>', 14, 'stroke-width="2.6"'),
+  cc: svg('<rect x="3" y="5" width="18" height="14" rx="3"/><path d="M10 10.5a2 2 0 1 0 0 3M17 10.5a2 2 0 1 0 0 3"/>'),
+  audio: svg('<path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/>'),
+  pip: svg('<rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor"/>'),
+  vol: svg('<path d="M4 9v6h4l5 4V5L8 9H4zM16.5 8.5a5 5 0 0 1 0 7"/>', 20),
+  prev: svg('<path d="M18 6v12L9 12zM6 6v12"/>', 24, 'fill="currentColor"'),
+  next: svg('<path d="M6 6v12l9-6zM18 6v12"/>', 24, 'fill="currentColor"'),
+  list: svg('<path d="M4 6h16M4 12h16M4 18h10"/>', 20),
+  full: svg('<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>', 20),
+};
+const logo = `<svg width="28" height="28" viewBox="0 0 30 30" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#d946ef"/><stop offset=".55" stop-color="#6d5dfc"/><stop offset="1" stop-color="#22d3ee"/></linearGradient></defs><rect width="30" height="30" rx="8" fill="#120e2e"/><path d="M10.5 8.2 21.5 14.4a.7.7 0 0 1 0 1.2L10.5 21.8a.7.7 0 0 1-1-.6V8.8a.7.7 0 0 1 1-.6z" fill="none" stroke="url(#lg)" stroke-width="2.6" stroke-linejoin="round"/><path d="M12.8 12 17.4 15 12.8 18z" fill="#fff"/></svg>`;
+
+const hill = 'polygon(0 72%, 30% 60%, 55% 68%, 80% 56%, 100% 64%, 100% 100%, 0 100%)';
+const dune = 'polygon(0 80%, 40% 66%, 100% 78%, 100% 100%, 0 100%)';
+const peak = 'polygon(0 100%, 0 70%, 28% 46%, 46% 62%, 70% 36%, 100% 66%, 100% 100%)';
+const flat = 'polygon(0 72%, 100% 72%, 100% 100%, 0 100%)';
+const S = {
+  ferry: ['linear-gradient(180deg,#05071a,#1b1648 45%,#57306f 64%,#c7707a 68%,#2a1a4a 69%,#03030a)', '#f6ead8', '75%', '27%', '8%', '#170f30', 'polygon(0 64%, 25% 60%, 50% 63%, 75% 58%, 100% 62%, 100% 69%, 0 69%)'],
+  salt: ['linear-gradient(180deg,#f0a46b,#f6d7a7)', '#fff4dc', '62%', '58%', '22%', '#1f3f66', flat],
+  glass: ['linear-gradient(180deg,#0f3b3a,#6fb3a0)', '#f4f1d0', '72%', '26%', '9%', '#0b2826', hill],
+  moons: ['linear-gradient(180deg,#1b1035,#5b2a6e)', '#ffd0e4', '70%', '30%', '12%', '#120a24', peak],
+  orbit: ['linear-gradient(180deg,#30120f,#c2462c)', '#ffd49a', '68%', '62%', '30%', '#1a0a08', dune],
+  static: ['linear-gradient(180deg,#ffd36b,#ff8f6b)', '#fff6d6', '50%', '56%', '40%', '#2b0f3a', dune],
+  cold: ['linear-gradient(180deg,#1d2a33,#5d7480)', '#d7e6ee', '40%', '40%', '14%', '#0e161b', peak],
+  blue: ['linear-gradient(180deg,#9fc4f0,#e3eefb)', '#ffffff', '36%', '42%', '24%', '#0b1e3d', flat],
+  tide: ['linear-gradient(180deg,#3b2a5a,#d07a6a)', '#fff4dc', '58%', '60%', '30%', '#1f3f66', flat],
+  news: ['linear-gradient(180deg,#141a2e,#2c3a66)', '#ff6b5e', '82%', '30%', '9%', '#0c1020', flat],
+  ice: ['linear-gradient(180deg,#9fd0e8,#e9f6fb)', '#ffffff', '30%', '30%', '16%', '#5b8fb0', peak],
+  velvet: ['linear-gradient(180deg,#2a0f2e,#8a2d5a)', '#ffc46b', '64%', '56%', '22%', '#1a081c', dune],
+  kids: ['linear-gradient(180deg,#3aa0ff,#9fd6ff)', '#fff3a6', '76%', '30%', '14%', '#2f8f4e', hill],
+  harbor: ['linear-gradient(180deg,#4b6a88,#b9cbd9)', '#fff8e6', '24%', '38%', '12%', '#21384f', flat],
+  pulse: ['linear-gradient(180deg,#120a2a,#3b1d78)', '#7cf3ff', '50%', '64%', '26%', '#0a0618', dune],
+};
+function art(k) {
+  if (k === 'pitch') return `<div class="art" style="background: repeating-linear-gradient(90deg, rgba(255,255,255,0.045) 0 8%, rgba(255,255,255,0) 8% 16%), linear-gradient(180deg, #0b3a1f, #1f7a3f)"><i class="flood" style="left: -12%"></i><i class="flood" style="right: -12%"></i><i class="pl"></i><i class="pc"></i></div>`;
+  const [bg, orb, x, y, s, land, clip] = S[k];
+  return `<div class="art" style="background: ${bg}"><i class="orb" style="left: ${x}; top: ${y}; width: ${s}; background: ${orb}; box-shadow: 0 0 80px ${orb}"></i><i class="land" style="background: ${land}; clip-path: ${clip}"></i></div>`;
+}
+
+const topBar = (on) => `<header class="top"><div class="brand">${logo}Play It Up</div><nav class="tabs" aria-label="Primary">${[['Home', '#home'], ['Live TV', '#live'], ['Movies', '#movies'], ['TV Shows', '#show'], ['Favorites', '#home']].map(([t, h]) => `<a class="tab${t === on ? ' on' : ''}" href="${h}" style="display: grid; place-items: center"${t === on ? ' aria-current="page"' : ''}>${t}</a>`).join('')}</nav><div class="tools"><button class="ib" aria-label="Search">${I.search}</button><button class="ib" aria-label="Settings">${I.sliders}</button></div></header>`;
+
+const ch = {
+  AS1: ['Arena Sports 1', '#0a7a3d'], AS2: ['Arena Sports 2', '#0a7a3d'], MN: ['Meridian News', '#b3261e'], AD: ['Atlas Docs', '#8a5a00'],
+  VM: ['Velvet Movies', '#6d28d9'], K: ['Kite Kids', '#0369a1'], H24: ['Harbor 24', '#0f766e'], P: ['Pulse Music', '#7c3aed'],
+};
+const liveCard = ([mono, scene, show, left, pct], ring) => `<article><div class="thumb" style="border-radius: 12px${ring ? '; outline: 2px solid #f5f5f7; outline-offset: 3px' : ''}">${art(scene)}<span class="plate tl-pos" style="color: ${ch[mono][1]}">${mono}</span><span class="live tr-pos">LIVE</span></div><div class="t1" style="font-size: 14px">${show}</div><div class="t2" style="font-size: 12px">${ch[mono][0]} · ${left}</div><div class="bar" style="margin-top: 8px; height: 3px; background: rgba(255,255,255,0.16)"><i style="width: ${pct}%"></i></div></article>`;
+const poster = ([title, scene, meta, ink]) => `<article><div class="thumb poster">${art(scene)}<div class="ptitle" style="color: ${ink}">${title}</div></div><div class="t1" style="font-size: 14px">${title}</div><div class="t2">${meta}</div></article>`;
+
+const live = [
+  ['AS1', 'pitch', 'Harbor City vs Northgate', '2nd half', 78],
+  ['MN', 'news', 'The Evening Report', '43 min left', 28],
+  ['AD', 'ice', 'Kingdom of Ice', '28 min left', 53],
+  ['VM', 'velvet', 'Late Show Double Bill', '2 h 53 min left', 21],
+  ['K', 'kids', 'Rocket Pals', '13 min left', 35],
+  ['H24', 'harbor', 'Coastline Weather', '13 min left', 57],
+];
+const movies = [
+  ['Night Ferry', 'ferry', '2024 · Drama', '#f6ead8'], ['Orbit Lane', 'orbit', '2024 · Sci-fi', '#ffd49a'], ['Summer Static', 'static', '2024 · Music', '#2b0f3a'],
+  ['Paper Moons', 'moons', '2023 · Comedy', '#ffd0e4'], ['Cold Open', 'cold', '2021 · Crime', '#ffffff'], ['Saltwater', 'salt', '2023 · Romance', '#1f3f66'],
+  ['Blue Hour', 'blue', '2023 · Mystery', '#0b1e3d'], ['Low Tide', 'tide', '2022 · Drama', '#fff4dc'],
+];
+
+const L = {
+  resume: [['Glasshouse', 'glass', 'S2 · E4 · 18 min left', 64], ['Saltwater', 'salt', '42 min left', 38], ['Paper Moons', 'moons', 'S1 · E7 · 9 min left', 82], ['Orbit Lane', 'orbit', '1 h 06 min left', 18]]
+    .map(([t, s, sub, p]) => `<article><div class="thumb">${art(s)}<div class="on-thumb"><div class="bar"><i style="width: ${p}%"></i></div></div></div><div class="t1">${t}</div><div class="t2">${sub}</div></article>`).join(''),
+  onnow: live.slice(0, 5).map((r) => liveCard(r)).join(''),
+  top: movies.map(poster).join(''),
+  strip: live.map((r, i) => liveCard(r, i === 0)).join(''),
+  grid: [...movies, ...movies.slice(3), ...movies.slice(0, 3)].map(poster).join(''),
+  genres: ['All', 'Action', 'Drama', 'Comedy', 'Sci-Fi', 'Thriller', 'Documentary', 'Family'].map((g, i) => `<button class="pill${i ? '' : ' on'}">${g}</button>`).join(''),
+  cats: '<h3>Categories</h3>' + [['All channels', '1,284'], ['Favorites', '18'], ['Sports', '96'], ['News', '64'], ['Movies', '120'], ['Kids', '42'], ['Documentary', '38'], ['Music', '27'], ['Local', '15']]
+    .map(([n, c], i) => `<button class="cat${i ? '' : ' on'}">${n}<span>${c}</span></button>`).join(''),
+  eps: [
+    ['1', 'Open Plan', '49 min', 'The Hales move in. Sun through every wall, and a neighbour who waves a little too long.', 100],
+    ['2', 'Load Bearing', '52 min', 'A crack in the atrium glass, and a contractor who swears it was not there yesterday.', 100],
+    ['3', 'Frosted', '47 min', 'Maya tints the bedroom panes. Someone scrapes a message into the outside of one.', 100],
+    ['4', 'The Night Shift', '52 min', 'With the power out, the house goes dark for the first time, and the street can finally see in.', 64],
+  ].map(([n, t, d, desc, p]) => `<article><div class="thumb">${art('glass')}${p === 100 ? `<span class="badge tl-pos">${I.check}</span>` : ''}<div class="on-thumb"><div class="bar"><i style="width: ${p}%; ${p === 100 ? 'background: rgba(245,245,247,0.55)' : ''}"></i></div></div></div><div class="t1">${n} · ${t}</div><div class="t2">${d}</div><div class="t3">${desc}</div></article>`).join(''),
+};
+
+// Guide: minutes from 20:00, window is 20:00–22:00, now = 20:47.
+const W = 120, NOW = 47;
+const pos = (m) => `${(Math.max(0, Math.min(W, m)) / W) * 100}%`;
+const rows = [
+  ['101', 'AS1', [[0, 60, 'Harbor City vs Northgate', 'sel'], [60, 135, 'Matchday Review']]],
+  ['102', 'AS2', [[-30, 90, 'Tennis: Indoor Finals'], [90, 150, 'Fight Night Preview']]],
+  ['110', 'MN', [[0, 30, 'Headlines'], [30, 90, 'The Evening Report'], [90, 120, 'World Tonight']]],
+  ['214', 'AD', [[-45, 15, 'Desert Engines'], [15, 75, 'Kingdom of Ice'], [75, 135, 'Deep Water Cities']]],
+  ['330', 'VM', [[0, 220, 'Late Show Double Bill']]],
+  ['412', 'K', [[0, 20, 'Puzzle Pups'], [20, 40, 'Tiny Trains'], [40, 60, 'Rocket Pals'], [60, 90, 'Story Time'], [90, 120, 'Sleepy Town']]],
+  ['501', 'H24', [[0, 30, 'Harbor Market'], [30, 60, 'Coastline Weather'], [60, 120, 'Local Tonight']]],
+  ['620', 'P', [[0, 120, 'Live Sessions: Winter Tour']]],
+];
+const hhmm = (m) => { const t = 20 * 60 + m; return `${String(Math.floor(t / 60) % 24).padStart(2, '0')}:${String(t % 60).padStart(2, '0')}`; };
+L.epg = `<div class="times"><div class="ch"></div><div class="tl">${[0, 30, 60, 90].map((m) => `<span style="left: ${pos(m)}">${hhmm(m)}</span>`).join('')}</div></div>`
+  + rows.map(([num, mono, progs]) => `<div class="grow"><div class="ch"><span class="num">${num}</span><span class="plate" style="color: ${ch[mono][1]}">${mono}</span><b>${ch[mono][0]}</b></div><div class="tl">${progs.map(([a, b, t, sel]) => {
+      const live = a <= NOW && NOW < b, cls = sel ? 'prog sel' : live ? 'prog now' : 'prog';
+      const past = live ? `<i class="past" style="width: ${((NOW - Math.max(a, 0)) / (Math.min(b, W) - Math.max(a, 0))) * 100}%"></i>` : '';
+      return `<div class="${cls}" style="left: ${pos(a)}; width: calc(${pos(b)} - ${pos(a)} - 6px)">${past}<span>${t}</span><small>${hhmm(a)} – ${hhmm(b)}</small></div>`;
+    }).join('')}</div></div>`).join('')
+  + `<div class="nowline" style="left: calc(220px + (100% - 220px) * ${NOW / W})"></div>`;
+
+document.querySelectorAll('[data-art]').forEach((el) => { el.outerHTML = art(el.dataset.art); });
+document.querySelectorAll('[data-top]').forEach((el) => { el.outerHTML = topBar(el.dataset.top); });
+document.querySelectorAll('[data-list]').forEach((el) => { el.innerHTML = L[el.dataset.list]; });
+document.querySelectorAll('[data-i]').forEach((el) => { el.insertAdjacentHTML('afterbegin', I[el.dataset.i]); });
+
+// Scale the 1440px mock down to fit narrow viewers; full size in a normal browser window.
+const fit = () => { document.getElementById('stage').style.zoom = Math.min(1, (document.documentElement.clientWidth - 16) / 1440); };
+fit(); addEventListener('resize', fit);
+</script>
+</body>
+</html>

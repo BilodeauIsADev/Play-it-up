@@ -1,0 +1,333 @@
+//! Playback: one mpv instance drawing into a GL texture that Slint shows in
+//! the player page and the mini player, so the UI can sit on top of video.
+
+pub mod mpv;
+
+use crate::core::model::{Hwdec, Settings};
+use crate::{AppWindow, Item, Player as PlayerUi, Track};
+use slint::{ComponentHandle, GraphicsAPI, RenderingState};
+use std::cell::RefCell;
+use std::num::NonZeroU32;
+use std::rc::Rc;
+
+pub use mpv::Event;
+
+fn hwdec(h: Hwdec) -> &'static str {
+    match h {
+        Hwdec::Auto => "auto-copy-safe",
+        Hwdec::Yes => "auto-safe",
+        Hwdec::No => "no",
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    mpv: Option<mpv::Mpv>,
+    /// Why there is no video output, if it failed.
+    error: Option<String>,
+    renderer: Option<mpv::Renderer>,
+    texture: Option<(NonZeroU32, (u32, u32))>,
+    /// A URL asked for before the renderer existed (mpv needs it first).
+    pending: Option<String>,
+    started: bool,
+    second: i64,
+    /// mpv plays in its own window; no renderer.
+    own_window: bool,
+}
+
+#[derive(Clone)]
+pub struct Player {
+    win: slint::Weak<AppWindow>,
+    inner: Rc<RefCell<Inner>>,
+}
+
+impl Player {
+    /// Hook into the window's rendering; call before the window is shown.
+    pub fn new(win: &AppWindow) -> Player {
+        let p = Player { win: win.as_weak(), inner: Rc::default() };
+        let (weak, inner) = (p.win.clone(), p.inner.clone());
+        let res = win.window().set_rendering_notifier(move |state, api| match state {
+            RenderingState::BeforeRendering => render(&weak, &inner, api),
+            RenderingState::RenderingTeardown => {
+                let mut i = inner.borrow_mut();
+                i.renderer = None;
+                i.texture = None;
+            }
+            _ => {}
+        });
+        if let Err(e) = res {
+            p.inner.borrow_mut().error = Some(format!("This system can't show video: {e:?}"));
+        }
+        p
+    }
+
+    /// Start mpv with the saved settings, replacing a running one; `on_event` runs on mpv's thread.
+    pub fn start(&self, s: &Settings, on_event: impl Fn(Event) + Send + 'static) {
+        let opts = mpv::Options {
+            own_window: s.own_window,
+            hwdec: hwdec(s.hardware_decoding),
+            cache: s.cache,
+            volume: s.default_volume,
+            extra_args: &s.extra_args,
+        };
+        let mut i = self.inner.borrow_mut();
+        // The old renderer goes in the next render pass, where its GL context is current.
+        i.mpv = None;
+        i.own_window = s.own_window;
+        match mpv::Mpv::new(s.libmpv_path.as_deref(), opts, on_event) {
+            Ok(m) => i.mpv = Some(m),
+            Err(e) => i.error = Some(e),
+        }
+        drop(i);
+        if let Some(w) = self.win.upgrade() {
+            w.global::<PlayerUi>().set_volume(s.default_volume as f32);
+            w.global::<PlayerUi>().set_own_window(s.own_window);
+            w.window().request_redraw();
+        }
+    }
+
+    /// Settings that mpv can change while running.
+    pub fn apply(&self, s: &Settings) {
+        if let Some(m) = &self.inner.borrow().mpv {
+            m.set("hwdec", hwdec(s.hardware_decoding));
+            m.set("cache", if s.cache { "yes" } else { "no" });
+        }
+    }
+
+    fn ui(&self) -> Option<AppWindow> {
+        self.win.upgrade()
+    }
+
+    fn mpv(&self) -> Option<mpv::Mpv> {
+        self.inner.borrow().mpv.clone()
+    }
+
+    pub fn play(&self, item: Item, url: &str, live: bool) {
+        let Some(w) = self.ui() else { return };
+        let p = w.global::<PlayerUi>();
+        p.set_item(item);
+        p.set_live(live);
+        p.set_active(true);
+        p.set_mini(false);
+        p.set_paused(false);
+        p.set_position(0.0);
+        p.set_duration(0.0);
+        p.set_pos_text("0:00".into());
+        p.set_dur_text("".into());
+        p.set_audio(Default::default());
+        p.set_subs(Default::default());
+        let mut i = self.inner.borrow_mut();
+        let Some(mpv) = i.mpv.clone() else {
+            let why = i.error.clone().unwrap_or_else(|| "The player is still starting.".into());
+            p.set_error(why.into());
+            p.set_buffering(false);
+            return;
+        };
+        p.set_error("".into());
+        p.set_buffering(true);
+        i.started = false;
+        i.second = -1;
+        // Names mpv's window and on-screen title; IPTV URLs end in bare stream ids.
+        mpv.set("force-media-title", &p.get_item().title);
+        if i.renderer.is_some() || i.own_window {
+            mpv.load(url);
+        } else if let Some(e) = i.error.clone() {
+            p.set_error(e.into());
+            p.set_buffering(false);
+        } else {
+            i.pending = Some(url.to_string());
+        }
+        drop(i);
+        w.window().request_redraw();
+    }
+
+    pub fn stop(&self) {
+        if let Some(m) = self.mpv() {
+            m.command(&["stop"]);
+        }
+        self.inner.borrow_mut().pending = None;
+        if let Some(w) = self.ui() {
+            w.global::<PlayerUi>().set_active(false);
+            self.set_fullscreen(false);
+        }
+    }
+
+    pub fn toggle(&self) {
+        if let Some(m) = self.mpv() {
+            m.command(&["cycle", "pause"]);
+        }
+    }
+
+    pub fn seek(&self, secs: f32) {
+        if let Some(m) = self.mpv() {
+            m.command(&["seek", &secs.to_string(), "absolute"]);
+        }
+    }
+
+    pub fn seek_by(&self, secs: f32) {
+        if let Some(m) = self.mpv() {
+            m.command(&["seek", &secs.to_string(), "relative"]);
+        }
+    }
+
+    pub fn set_volume(&self, v: f32) {
+        if let Some(m) = self.mpv() {
+            m.set("volume", &v.round().clamp(0.0, 100.0).to_string());
+            if v > 0.0 {
+                m.set("mute", "no");
+            }
+        }
+    }
+
+    pub fn toggle_mute(&self) {
+        if let Some(m) = self.mpv() {
+            m.command(&["cycle", "mute"]);
+        }
+    }
+
+    pub fn pick(&self, prop: &str, id: &str) {
+        if let Some(m) = self.mpv() {
+            m.set(prop, id);
+        }
+        self.refresh_tracks();
+    }
+
+    pub fn set_fullscreen(&self, on: bool) {
+        if let Some(w) = self.ui() {
+            w.window().set_fullscreen(on);
+            w.global::<PlayerUi>().set_fullscreen(on);
+        }
+    }
+
+    /// Track lists come from many property reads, so build them off the UI thread.
+    fn refresh_tracks(&self) {
+        let (Some(m), Some(w)) = (self.mpv(), self.ui()) else { return };
+        let weak = w.as_weak();
+        std::thread::spawn(move || {
+            let tracks = m.tracks();
+            let _ = weak.upgrade_in_event_loop(move |w| {
+                let pick = |kind: &str| -> Vec<Track> {
+                    tracks
+                        .iter()
+                        .filter(|t| t.1 == kind)
+                        .map(|(id, _, label, on)| Track { id: id.as_str().into(), label: label.as_str().into(), on: *on })
+                        .collect()
+                };
+                let mut subs = pick("sub");
+                let any_on = subs.iter().any(|t| t.on);
+                subs.insert(0, Track { id: "no".into(), label: "Off".into(), on: !any_on });
+                let p = w.global::<PlayerUi>();
+                p.set_audio(crate::app::model(pick("audio")));
+                p.set_subs(crate::app::model(subs));
+            });
+        });
+    }
+
+    /// Apply an mpv event to the UI. Returns true when playback ended on its own.
+    pub fn handle(&self, e: Event) -> bool {
+        let Some(w) = self.ui() else { return false };
+        let p = w.global::<PlayerUi>();
+        match e {
+            Event::Loading => p.set_buffering(true),
+            Event::Loaded => self.refresh_tracks(),
+            Event::TracksChanged => self.refresh_tracks(),
+            Event::Pause(v) => p.set_paused(v),
+            Event::Buffering(v) => p.set_buffering(v),
+            Event::Position(t) => {
+                let mut i = self.inner.borrow_mut();
+                if !i.started {
+                    i.started = true;
+                    p.set_buffering(false);
+                }
+                // The UI only shows whole seconds; skip the other ~29 updates a second.
+                if t.floor() as i64 != i.second {
+                    i.second = t.floor() as i64;
+                    p.set_position(t as f32);
+                    p.set_pos_text(crate::app::clock(t).into());
+                }
+            }
+            Event::Duration(d) => {
+                p.set_duration(d as f32);
+                p.set_dur_text(crate::app::clock(d).into());
+            }
+            Event::Volume(v) => p.set_volume(v as f32),
+            Event::Mute(v) => p.set_muted(v),
+            Event::Closed => return p.get_active(),
+            Event::Ended { error } => {
+                if !p.get_active() {
+                    return false;
+                }
+                match error {
+                    Some(e) => {
+                        p.set_buffering(false);
+                        p.set_error(format!("mpv reported: {e}.").into());
+                    }
+                    None if p.get_live() => {
+                        p.set_buffering(false);
+                        p.set_error("The stream ended. Try again, or pick another channel.".into());
+                    }
+                    None => return true,
+                }
+            }
+        }
+        false
+    }
+}
+
+fn render(weak: &slint::Weak<AppWindow>, inner: &Rc<RefCell<Inner>>, api: &GraphicsAPI) {
+    let Some(w) = weak.upgrade() else { return };
+    let mut i = inner.borrow_mut();
+    let i = &mut *i;
+    // Drop a renderer for a replaced mpv, or when mpv has its own window; the GL context is current here.
+    if i.renderer.as_ref().is_some_and(|r| i.own_window || !i.mpv.as_ref().is_some_and(|m| r.is_for(m))) {
+        i.renderer = None;
+        i.texture = None;
+        w.global::<PlayerUi>().set_video(Default::default());
+    }
+    if i.own_window {
+        return;
+    }
+    if i.renderer.is_none() && i.error.is_none() {
+        let (Some(mpv), GraphicsAPI::NativeOpenGL { get_proc_address }) = (i.mpv.clone(), api) else { return };
+        let redraw = weak.clone();
+        match mpv.create_renderer(get_proc_address, move || {
+            let _ = redraw.upgrade_in_event_loop(|w| w.window().request_redraw());
+        }) {
+            Ok(r) => {
+                i.renderer = Some(r);
+                if let Some(url) = i.pending.take() {
+                    mpv.load(&url);
+                }
+            }
+            Err(e) => {
+                i.error = Some(e.clone());
+                if i.pending.take().is_some() {
+                    w.global::<PlayerUi>().set_error(e.into());
+                }
+                return;
+            }
+        }
+    }
+    let p = w.global::<PlayerUi>();
+    if !p.get_active() {
+        return;
+    }
+    // Render at the size the video is shown, so the mini player doesn't upload a full-window frame.
+    let size = w.window().size();
+    let (vw, vh) = if p.get_mini() {
+        let s = w.window().scale_factor();
+        ((380.0 * s) as u32, (380.0 * 9.0 / 16.0 * s) as u32)
+    } else {
+        (size.width, size.height)
+    };
+    let Some(r) = i.renderer.as_mut() else { return };
+    if let Some(t) = r.render(vw, vh)
+        && i.texture != Some(t)
+    {
+        i.texture = Some(t);
+        // SAFETY: the texture lives until the renderer resizes or drops it, and we replace
+        // the image whenever that happens (the id/size check above).
+        let img = unsafe { slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(t.0, t.1.into()).build() };
+        p.set_video(img);
+    }
+}

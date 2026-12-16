@@ -1,0 +1,124 @@
+import { Theme, Icons } from "theme.slint";
+import { App, Hero, Listing, Page } from "state.slint";
+import { Backdrop, Notice, Pill, PosterCard, RoundBtn } from "kit.slint";
+import { HeroCopy } from "home.slint";
+import { ListView } from "std-widgets.slint";
+
+// Category pills in one line, paged with arrows (no nested horizontal scrolling).
+component PillRow inherits Rectangle {
+    in property <Listing> data;
+    in property <Page> page;
+    private property <length> offset: 0;
+    height: 40px;
+    Rectangle {
+        clip: true;
+        row := HorizontalLayout {
+            x: -root.offset;
+            y: 2px;
+            width: self.preferred-width;
+            height: 36px;
+            spacing: 8px;
+            animate x {
+                duration: 300ms;
+                easing: ease-out;
+            }
+            for c[i] in root.data.cats: Pill {
+                text: c.name;
+                count: c.count;
+                on: i == root.data.cat;
+                clicked => {
+                    App.pick-cat(root.page, i);
+                }
+            }
+        }
+    }
+
+    if root.offset > 0: RoundBtn {
+        x: 0;
+        size: 36px;
+        icon: Icons.back;
+        fill: #000000d0;
+        label: "Scroll categories left";
+        clicked => {
+            root.offset = max(0, root.offset - root.width * 0.7);
+        }
+    }
+    if row.preferred-width - root.offset > root.width: RoundBtn {
+        x: root.width - 36px;
+        size: 36px;
+        icon: Icons.right;
+        fill: #000000d0;
+        label: "Scroll categories right";
+        clicked => {
+            root.offset = min(row.preferred-width - root.width, root.offset + root.width * 0.7);
+        }
+    }
+}
+
+export component BrowsePage inherits Rectangle {
+    in property <Listing> data;
+    in property <Hero> hero;
+    in property <Page> page;
+    in property <string> noun;
+    private property <length> gap: 20px;
+    private property <length> inner: self.width - 2 * Theme.margin - 14px;
+    private property <int> cols: max(3, floor((self.inner + self.gap) / (160px + self.gap)));
+    private property <length> cw: (self.inner - (self.cols - 1) * self.gap) / self.cols;
+    private property <int> rows: ceil(self.data.items.length / self.cols);
+    private property <length> hero-h: max(420px, min(580px, self.height * 0.62));
+    private property <string> message: !App.has-sources ? "Add a source from Settings to start browsing." : !App.has-xtream ? root.noun + " require an Xtream Codes source. M3U playlists only support live channels." : self.data.loading ? "Loading " + root.noun.to-lowercase() + "…" : self.data.error != "" ? self.data.error : self.data.filtered && self.data.items.length == 0 ? "No titles match your country or language filter. Adjust it in Settings." : self.data.empty;
+    if App.ready: ListView {
+        for r in root.rows + 1: Rectangle {
+            height: r == 0 ? (root.hero.show ? root.hero-h + 40px : 136px) + (root.message != "" ? 220px : 28px) : root.cw * 1.5 + 64px;
+            if r == 0: Rectangle {
+                if root.hero.show: Backdrop {
+                    y: 0;
+                    height: root.hero-h;
+                    item: root.hero.item;
+                }
+                if root.hero.show: HeroCopy {
+                    x: Theme.margin;
+                    y: 0;
+                    width: min(600px, root.width * 0.5);
+                    height: root.hero-h - 64px;
+                    hero: root.hero;
+                    title-size: 64px;
+                    act => {
+                        App.activate(root.hero.item);
+                    }
+                }
+                if root.data.cats.length > 1: PillRow {
+                    x: Theme.margin;
+                    y: root.hero.show ? root.hero-h - 20px : 88px;
+                    width: root.inner;
+                    data: root.data;
+                    page: root.page;
+                }
+                if root.message != "": Notice {
+                    x: Theme.margin;
+                    y: parent.height - 220px;
+                    width: root.inner;
+                    height: 200px;
+                    text: root.message;
+                    error: root.data.error != "" && !root.data.loading;
+                }
+            }
+            if r > 0: Rectangle {
+                for c in min(root.cols, root.data.items.length - (r - 1) * root.cols): PosterCard {
+                    x: Theme.margin + c * (root.cw + root.gap);
+                    y: 0;
+                    width: root.cw;
+                    item: root.data.items[(r - 1) * root.cols + c];
+                    clicked => {
+                        App.activate(self.item);
+                    }
+                    changed hover => {
+                        if (self.hover) {
+                            App.feature(root.page, self.item.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

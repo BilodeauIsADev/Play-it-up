@@ -1,0 +1,279 @@
+import { Theme, Icons } from "theme.slint";
+import { App, Page, Player, Prefs, Win } from "state.slint";
+import { Tab, RoundBtn, Hit, CaptionButtons } from "kit.slint";
+import { HomePage } from "home.slint";
+import { LivePage } from "live.slint";
+import { BrowsePage } from "browse.slint";
+import { FavoritesPage, SearchPage } from "collection.slint";
+import { SeriesPage } from "series.slint";
+import { SettingsPage } from "settings.slint";
+import { PlayerPage, MiniPlayer } from "player.slint";
+
+export { App, Player, Prefs, Win }
+
+component TopBar inherits Rectangle {
+    height: 72px;
+    // Strong enough to keep the tabs legible over scrolled cards (no backdrop blur in Slint).
+    background: @linear-gradient(180deg, #000000f0 0%, #000000c0 65%, #00000000 100%);
+    // Drag the window by the bar and double-click to maximize, like a system title bar.
+    WindowMoveArea {
+        enabled: Win.custom;
+        TouchArea {
+            enabled: Win.custom;
+            double-clicked => {
+                Win.maximized = !Win.maximized;
+            }
+        }
+
+        HorizontalLayout {
+            padding-left: 32px;
+            padding-right: 32px;
+            padding-top: Win.custom ? 32px : 0px;
+            HorizontalLayout {
+                width: 280px;
+                spacing: 10px;
+                alignment: start;
+                VerticalLayout {
+                    alignment: center;
+                    Image {
+                        source: Icons.logo;
+                        width: 28px;
+                        height: 28px;
+                    }
+                }
+
+                Text {
+                    text: "Play It Up";
+                    color: Theme.ink;
+                    font-size: 15px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                alignment: center;
+                for t[i] in [
+                    { label: "Home", page: Page.home },
+                    { label: "Live TV", page: Page.live },
+                    { label: "Movies", page: Page.movies },
+                    { label: "TV Shows", page: Page.shows },
+                    { label: "Favorites", page: Page.favorites },
+                ]: VerticalLayout {
+                    alignment: center;
+                    Tab {
+                        text: t.label;
+                        on: App.page == t.page && !App.series.open;
+                        clicked => {
+                            App.navigate(t.page);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                width: 280px;
+                spacing: 6px;
+                alignment: end;
+                if App.update-nudge != "": VerticalLayout {
+                    alignment: center;
+                    Tab {
+                        text: App.update-nudge + " available";
+                        on: true;
+                        clicked => {
+                            App.navigate(Page.settings);
+                        }
+                    }
+                }
+                if App.page == Page.live || App.page == Page.movies || App.page == Page.shows || App.page == Page.favorites: VerticalLayout {
+                    alignment: center;
+                    RoundBtn {
+                        glass: false;
+                        icon: Icons.plus;
+                        label: "Add source";
+                        clicked => {
+                            Prefs.adding = true;
+                            App.navigate(Page.settings);
+                        }
+                    }
+                }
+                if App.page == Page.live || App.page == Page.favorites: VerticalLayout {
+                    alignment: center;
+                    RoundBtn {
+                        property <bool> cards: App.page == Page.live ? App.live-grid : !App.channel-list;
+                        glass: false;
+                        icon: self.cards ? Icons.list : Icons.grid;
+                        label: App.page == Page.live ? (self.cards ? "Show the guide" : "Show channel cards") : (self.cards ? "Show channels as a list" : "Show channels as cards");
+                        clicked => {
+                            if (App.page == Page.live) {
+                                App.live-grid = !App.live-grid;
+                            } else {
+                                App.channel-list = !App.channel-list;
+                            }
+                        }
+                    }
+                }
+                if App.page == Page.live || App.page == Page.movies || App.page == Page.shows || App.page == Page.favorites: VerticalLayout {
+                    alignment: center;
+                    Tab {
+                        text: App.sort == 0 ? "Sort" : App.sort == 1 ? "A–Z" : "Z–A";
+                        on: App.sort != 0;
+                        clicked => {
+                            App.cycle-sort();
+                        }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    RoundBtn {
+                        glass: App.page == Page.search;
+                        icon: Icons.search;
+                        label: "Search";
+                        clicked => {
+                            App.navigate(Page.search);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    RoundBtn {
+                        glass: App.page == Page.settings;
+                        icon: Icons.sliders;
+                        label: "Settings";
+                        clicked => {
+                            App.navigate(Page.settings);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Play It Up";
+    icon: Icons.logo;
+    no-frame: Win.custom;
+    resize-border-width: Win.custom ? 6px : 0px;
+    maximized <=> Win.maximized;
+    minimized <=> Win.minimized;
+    background: #000;
+    default-font-family: "Inter";
+    preferred-width: 1440px;
+    preferred-height: 900px;
+    min-width: 1024px;
+    min-height: 640px;
+    private property <bool> full-player: Player.active && !Player.mini;
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (root.full-player) {
+                if (e.text == " " || e.text == "k") {
+                    Player.toggle();
+                    return accept;
+                }
+                if (e.text == "f") {
+                    Player.set-fullscreen(!Player.fullscreen);
+                    return accept;
+                }
+                if (e.text == "m") {
+                    Player.toggle-mute();
+                    return accept;
+                }
+                if (e.text == Key.Escape) {
+                    if (Player.fullscreen) {
+                        Player.set-fullscreen(false);
+                    } else {
+                        Player.minimize();
+                    }
+                    return accept;
+                }
+                if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
+                    if (!Player.live) {
+                        Player.seek-by(e.text == Key.LeftArrow ? -10 : 10);
+                    }
+                    return accept;
+                }
+                if (e.text == Key.UpArrow || e.text == Key.DownArrow) {
+                    Player.set-volume(max(0, min(100, Player.volume + (e.text == Key.UpArrow ? 5 : -5))));
+                    return accept;
+                }
+                if (e.text == Key.PageUp || e.text == Key.PageDown) {
+                    if (Player.live) {
+                        Player.step(e.text == Key.PageUp ? -1 : 1);
+                    }
+                    return accept;
+                }
+            }
+            if (e.text == Key.Escape && App.series.open) {
+                App.close-series();
+                return accept;
+            }
+            return reject;
+        }
+        Rectangle {
+            visible: !root.full-player;
+            HomePage {
+                visible: App.page == Page.home;
+            }
+
+            LivePage {
+                visible: App.page == Page.live;
+            }
+
+            BrowsePage {
+                visible: App.page == Page.movies;
+                data: App.movies;
+                hero: App.movies-hero;
+                page: Page.movies;
+                noun: "Movies";
+            }
+
+            BrowsePage {
+                visible: App.page == Page.shows;
+                data: App.shows;
+                hero: App.shows-hero;
+                page: Page.shows;
+                noun: "TV shows";
+            }
+
+            FavoritesPage {
+                visible: App.page == Page.favorites;
+            }
+
+            SearchPage {
+                visible: App.page == Page.search;
+                active: App.page == Page.search && !root.full-player;
+            }
+
+            SettingsPage {
+                visible: App.page == Page.settings;
+            }
+
+            if App.series.open: SeriesPage { }
+            TopBar {
+                y: 0;
+            }
+
+            if Player.active && Player.mini: MiniPlayer {
+                x: parent.width - self.width - 24px;
+                y: parent.height - self.height - 24px;
+            }
+        }
+
+        if root.full-player: PlayerPage { }
+        if Win.custom && !root.full-player: CaptionButtons {
+            x: root.width - self.width;
+            y: 0;
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+    // Rust calls this when the player opens, so shortcuts don't go to a hidden text field.
+    public function focus-keys() {
+        keys.focus();
+    }
+}

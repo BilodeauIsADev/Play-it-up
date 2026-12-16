@@ -1,0 +1,596 @@
+import { Theme, Icons } from "theme.slint";
+import { Prefs, SourceRow, Opt } from "state.slint";
+import { Btn, Field, Hit, Segmented, Slider, Bar, RoundBtn } from "kit.slint";
+
+component Card inherits Rectangle {
+    in property <string> title;
+    in property <string> text;
+    border-radius: 18px;
+    background: Theme.faint;
+    height: lay.preferred-height;
+    lay := VerticalLayout {
+        padding: 28px;
+        spacing: 16px;
+        Text {
+            text: root.title;
+            color: Theme.ink;
+            font-size: 22px;
+            font-weight: 700;
+            letter-spacing: -0.44px;
+        }
+
+        if root.text != "": Text {
+            text: root.text;
+            color: Theme.ink3;
+            font-size: 14px;
+            wrap: word-wrap;
+        }
+        @children
+    }
+}
+
+component Label inherits Text {
+    color: Theme.ink2;
+    font-size: 13px;
+    font-weight: 600;
+}
+
+component SmallBtn inherits Btn {
+    height: 34px;
+    primary: false;
+}
+
+component SourceCard inherits Rectangle {
+    in property <SourceRow> src;
+    private property <bool> confirm;
+    private property <string> pass;
+    border-radius: 14px;
+    background: Theme.faint;
+    height: lay.preferred-height;
+    lay := VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        HorizontalLayout {
+            spacing: 14px;
+            Rectangle {
+                width: 44px;
+                height: 44px;
+                border-radius: 11px;
+                background: root.src.kind == "X" ? #6d5dfc : #0f766e;
+                Text {
+                    text: root.src.kind;
+                    color: #fff;
+                    font-size: root.src.kind == "X" ? 16px : 12px;
+                    font-weight: 800;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: root.src.name;
+                    color: Theme.ink;
+                    font-size: 15px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: root.src.sub;
+                    color: Theme.ink3;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: end;
+                VerticalLayout {
+                    alignment: center;
+                    SmallBtn {
+                        text: "Test";
+                        clicked => {
+                            Prefs.test-source(root.src.id);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    SmallBtn {
+                        text: "Refresh";
+                        icon: Icons.refresh;
+                        clicked => {
+                            Prefs.refresh-source(root.src.id);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    SmallBtn {
+                        text: root.confirm ? "Delete source" : "Delete";
+                        icon: Icons.trash;
+                        danger: root.confirm;
+                        clicked => {
+                            if (root.confirm) {
+                                Prefs.remove-source(root.src.id);
+                            }
+                            root.confirm = !root.confirm;
+                        }
+                    }
+                }
+            }
+        }
+
+        if root.src.busy || root.src.status != "": Text {
+            text: root.src.busy ? "Working…" : root.src.status;
+            color: root.src.busy ? Theme.ink3 : root.src.ok ? #30d158 : #ff6961;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        if root.src.needs-password: HorizontalLayout {
+            spacing: 10px;
+            alignment: stretch;
+            Field {
+                horizontal-stretch: 1;
+                label: "Password needed: enter it again to use this source";
+                password: true;
+                text <=> root.pass;
+                accepted => {
+                    Prefs.set-password(root.src.id, root.pass);
+                }
+            }
+
+            VerticalLayout {
+                alignment: end;
+                horizontal-stretch: 0;
+                SmallBtn {
+                    text: "Save";
+                    primary: true;
+                    height: 40px;
+                    clicked => {
+                        Prefs.set-password(root.src.id, root.pass);
+                    }
+                }
+            }
+        }
+    }
+}
+
+component Chips inherits Rectangle {
+    in property <[Opt]> opts;
+    callback toggled(string);
+    private property <int> cols: max(1, floor((self.width + 8px) / (196px + 8px)));
+    // Columns share the row so the grid fills the card edge to edge.
+    private property <length> cw: (self.width + 8px) / self.cols - 8px;
+    height: ceil(self.opts.length / self.cols) * 44px;
+    for o[i] in root.opts: Hit {
+        x: mod(i, root.cols) * (root.cw + 8px);
+        y: floor(i / root.cols) * 44px;
+        width: root.cw;
+        height: 36px;
+        radius: 10px;
+        label: o.label;
+        accessible-checkable: true;
+        accessible-checked: o.on;
+        clicked => {
+            root.toggled(o.code);
+        }
+        Rectangle {
+            border-radius: 10px;
+            background: o.on ? Theme.ink : parent.hover ? Theme.wash : Theme.line;
+        }
+
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 8px;
+            Text {
+                text: o.code;
+                color: o.on ? #000 : Theme.ink;
+                font-size: 12px;
+                font-weight: 800;
+                vertical-alignment: center;
+                width: 34px;
+            }
+
+            Text {
+                text: o.label;
+                color: o.on ? #000000b3 : Theme.ink2;
+                font-size: 13px;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+        }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    private property <bool> adding <=> Prefs.adding;
+    private property <int> kind;
+    private property <string> name;
+    private property <string> server;
+    private property <string> user;
+    private property <string> pass;
+    private property <string> url;
+    private property <string> epg;
+    changed adding => {
+        if (!self.adding) {
+            self.name = "";
+            self.server = "";
+            self.user = "";
+            self.pass = "";
+            self.url = "";
+            self.epg = "";
+        }
+    }
+    // Rust bumps the source count after a successful add; close the form then.
+    changed source-count => {
+        self.adding = false;
+    }
+    private property <int> source-count: Prefs.sources.length;
+    Flickable {
+        x: 0;
+        y: 0;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: root.width;
+            padding-top: 104px;
+            padding-bottom: 80px;
+            padding-left: max(Theme.margin, (root.width - 900px) / 2);
+            padding-right: max(Theme.margin, (root.width - 900px) / 2);
+            spacing: 24px;
+            VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: "Settings";
+                    color: Theme.ink;
+                    font-size: 48px;
+                    font-weight: 700;
+                    letter-spacing: -1.6px;
+                }
+
+                Text {
+                    text: "Sources, playback, filters and updates.";
+                    color: Theme.ink3;
+                    font-size: 15px;
+                }
+            }
+
+            Card {
+                title: "Sources";
+                text: "Add an Xtream Codes account or an M3U playlist. Xtream passwords are kept in your operating system's keystore.";
+                if Prefs.sources.length == 0 && !root.adding: Text {
+                    text: "No sources yet.";
+                    color: Theme.ink3;
+                    font-size: 14px;
+                }
+                for s in Prefs.sources: SourceCard {
+                    src: s;
+                }
+                if !root.adding: HorizontalLayout {
+                    alignment: start;
+                    Btn {
+                        text: "Add source";
+                        icon: Icons.plus;
+                        height: 40px;
+                        clicked => {
+                            root.adding = true;
+                        }
+                    }
+                }
+                if root.adding: VerticalLayout {
+                    spacing: 14px;
+                    Segmented {
+                        options: ["Xtream Codes", "M3U URL"];
+                        selected: root.kind;
+                        picked(i) => {
+                            root.kind = i;
+                        }
+                    }
+
+                    Field {
+                        label: "Display name";
+                        placeholder: "My provider";
+                        text <=> root.name;
+                    }
+
+                    if root.kind == 0: Field {
+                        label: "Server URL";
+                        placeholder: "http://provider.example:8080";
+                        text <=> root.server;
+                    }
+                    if root.kind == 0: HorizontalLayout {
+                        spacing: 12px;
+                        Field {
+                            label: "Username";
+                            text <=> root.user;
+                        }
+
+                        Field {
+                            label: "Password";
+                            password: true;
+                            text <=> root.pass;
+                        }
+                    }
+                    if root.kind == 1: Field {
+                        label: "Playlist URL";
+                        placeholder: "https://example.com/playlist.m3u";
+                        text <=> root.url;
+                    }
+                    Field {
+                        label: "EPG XMLTV URL (optional)";
+                        text <=> root.epg;
+                    }
+
+                    if Prefs.form-error != "": Text {
+                        text: Prefs.form-error;
+                        color: #ff6961;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        alignment: start;
+                        Btn {
+                            text: Prefs.saving ? "Saving…" : "Save source";
+                            height: 40px;
+                            clicked => {
+                                if (!Prefs.saving) {
+                                    Prefs.add-source(root.kind == 0 ? "xtream" : "m3u", root.name, root.server, root.user, root.pass, root.url, root.epg);
+                                }
+                            }
+                        }
+
+                        Btn {
+                            text: "Cancel";
+                            primary: false;
+                            height: 40px;
+                            clicked => {
+                                root.adding = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                title: "Player";
+                VerticalLayout {
+                    spacing: 8px;
+                    Label {
+                        text: "libmpv";
+                    }
+
+                    Text {
+                        text: Prefs.libmpv-status;
+                        color: Prefs.libmpv-ok ? #30d158 : #ff6961;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+
+                    if !Prefs.libmpv-ok: Text {
+                        text: Prefs.libmpv-help;
+                        color: Theme.ink2;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 10px;
+                    path := Field {
+                        horizontal-stretch: 1;
+                        label: "Custom libmpv file (optional)";
+                        placeholder: "Leave empty to use the bundled or system libmpv";
+                        text: Prefs.libmpv-path;
+                        done(t) => {
+                            if (t != Prefs.libmpv-path) {
+                                Prefs.set-libmpv-path(t);
+                            }
+                        }
+                        accepted(t) => {
+                            Prefs.set-libmpv-path(t);
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: end;
+                        horizontal-stretch: 0;
+                        SmallBtn {
+                            text: "Browse…";
+                            height: 40px;
+                            clicked => {
+                                Prefs.browse-libmpv();
+                            }
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: end;
+                        horizontal-stretch: 0;
+                        SmallBtn {
+                            text: "Re-check";
+                            height: 40px;
+                            clicked => {
+                                Prefs.reprobe();
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Label {
+                        text: "Video";
+                    }
+
+                    Segmented {
+                        options: ["In the app", "Separate mpv window"];
+                        selected: Prefs.own-window ? 1 : 0;
+                        picked(i) => {
+                            Prefs.set-own-window(i == 1);
+                        }
+                    }
+
+                    Text {
+                        text: Prefs.own-window ? "mpv opens its own window with its own controls. Use it if video doesn't show inside the app." : "Video plays inside Play It Up.";
+                        color: Theme.ink3;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Label {
+                        text: "Hardware decoding";
+                    }
+
+                    Segmented {
+                        options: ["Auto", "On", "Off"];
+                        selected: Prefs.hwdec;
+                        picked(i) => {
+                            Prefs.set-hwdec(i);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Label {
+                        text: "Network cache";
+                    }
+
+                    Segmented {
+                        options: ["On", "Off"];
+                        selected: Prefs.cache ? 0 : 1;
+                        picked(i) => {
+                            Prefs.set-cache(i == 0);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 10px;
+                    Label {
+                        text: "Default volume · " + Prefs.volume;
+                    }
+
+                    Slider {
+                        width: 280px;
+                        label: "Default volume";
+                        value: Prefs.volume;
+                        committed(v) => {
+                            Prefs.set-volume(round(v));
+                        }
+                    }
+                }
+            }
+
+            Card {
+                title: "Country & language filter";
+                text: "Limit Live TV, Movies and TV Shows to matching categories, such as \"US | Sports\" or \"EN ◉ Anime\". Countries and languages combine with OR. Leave everything unselected to show all.";
+                if Prefs.filter-summary != "": HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: Prefs.filter-summary;
+                        color: Theme.ink;
+                        font-size: 14px;
+                        font-weight: 600;
+                        vertical-alignment: center;
+                    }
+
+                    HorizontalLayout {
+                        alignment: end;
+                        SmallBtn {
+                            text: "Clear all filters";
+                            clicked => {
+                                Prefs.clear-filters();
+                            }
+                        }
+                    }
+                }
+                Label {
+                    text: "Countries";
+                }
+
+                Chips {
+                    opts: Prefs.countries;
+                    toggled(c) => {
+                        Prefs.toggle-country(c);
+                    }
+                }
+
+                Label {
+                    text: "Languages";
+                }
+
+                Chips {
+                    opts: Prefs.languages;
+                    toggled(c) => {
+                        Prefs.toggle-language(c);
+                    }
+                }
+            }
+
+            Card {
+                title: "Updates";
+                text: "This is Play It Up " + Prefs.version + ". New releases are published on GitHub.";
+                if Prefs.update.message != "": Text {
+                    text: Prefs.update.message;
+                    color: Theme.ink2;
+                    font-size: 14px;
+                    wrap: word-wrap;
+                }
+                if Prefs.update.state == 3: Bar {
+                    value: Prefs.update.progress;
+                }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    if Prefs.update.state != 5: Btn {
+                        text: Prefs.update.state == 1 ? "Checking…" : "Check for updates";
+                        primary: false;
+                        height: 40px;
+                        clicked => {
+                            if (Prefs.update.state != 1 && Prefs.update.state != 3) {
+                                Prefs.check-update();
+                            }
+                        }
+                    }
+                    if Prefs.update.state == 2: Btn {
+                        text: "Download " + Prefs.update.version;
+                        height: 40px;
+                        clicked => {
+                            Prefs.download-update();
+                        }
+                    }
+                    if Prefs.update.state == 4: Btn {
+                        text: "Restart & install";
+                        height: 40px;
+                        clicked => {
+                            Prefs.install-update();
+                        }
+                    }
+                }
+
+                if Prefs.update.notes != "": Text {
+                    text: Prefs.update.notes;
+                    color: Theme.ink3;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    max-height: 160px;
+                }
+            }
+
+            Card {
+                title: "Privacy";
+                text: "Play It Up has no accounts, analytics or telemetry. Your sources, favorites and history stay on this computer; it only talks to your providers, the image hosts they point to, and GitHub when you check for updates.";
+            }
+        }
+    }
+}

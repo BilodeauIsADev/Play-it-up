@@ -1,13 +1,14 @@
 # Build Windows (NSIS .exe) and Linux (AppImage), attach to a GitHub Release.
+# Bump `version` in Cargo.toml first; the tag must match it.
 # Create a release by pushing an annotated tag. The tag message becomes the
 # GitHub release body (in-app changelog), e.g.:
-#   git tag -a v0.3.3 -m "$(cat <<'EOF'
-#   Play It Up 0.3.3
+#   git tag -a v0.4.0 -m "$(cat <<'EOF'
+#   Play It Up 0.4.0
 #
 #   - Notable change
 #   EOF
 #   )"
-#   git push origin v0.3.3
+#   git push origin v0.4.0
 
 name: Release
 
@@ -23,73 +24,111 @@ on:
 permissions:
   contents: write
 
-env:
-  # Skip code signing on CI (no Apple / Windows certs in this workflow).
-  CSC_IDENTITY_AUTO_DISCOVERY: false
-
 jobs:
-  build-windows:
-    runs-on: windows-latest
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - id: v
+        name: Check the tag matches Cargo.toml
+        run: |
+          tag="${GITHUB_REF_NAME#[vV]}"
+          crate="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          if [ "$tag" != "$crate" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate"
+            exit 1
+          fi
+          echo "version=$crate" >> "$GITHUB_OUTPUT"
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
+  build-windows:
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Build
+        run: cargo build --release --locked
 
-      - name: Build app & NSIS installer
-        run: npm run dist:win
+      - name: Fetch libmpv
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Baseline x86-64 build (the -v3 one needs AVX2).
+          gh release download --repo shinchiro/mpv-winbuild-cmake --pattern 'mpv-dev-x86_64-[0-9]*.7z' --output libmpv.7z
+          mkdir pkg
+          7z e libmpv.7z -opkg libmpv-2.dll -r
+          cp target/release/play-it-up.exe pkg/
 
-      - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+      - name: Build installer
+        shell: bash
+        run: |
+          MAKENSIS="$(command -v makensis || echo '/c/Program Files (x86)/NSIS/makensis.exe')"
+          if [ ! -x "$MAKENSIS" ]; then
+            choco install nsis -y --no-progress
+            MAKENSIS='/c/Program Files (x86)/NSIS/makensis.exe'
+          fi
+          mkdir -p release
+          # Dash switches: Git Bash would rewrite /D... as a path.
+          "$MAKENSIS" -DVERSION="$VERSION" -DSRC="$(cygpath -w "$PWD/pkg")" \
+            -DOUT="$(cygpath -w "$PWD/release/Play-It-Up-Setup-$VERSION.exe")" packaging/windows/installer.nsi
+
+      - uses: actions/upload-artifact@v4
         with:
           name: windows-nsis
-          path: |
-            release/*.exe
-            release/latest.yml
+          path: release/*.exe
           if-no-files-found: error
 
   build-linux:
-    runs-on: ubuntu-latest
+    needs: version
+    # Oldest supported runner, so the AppImage runs on older glibc too.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-          cache: npm
-
-      - name: Install Linux build dependencies
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libarchive-tools
+          sudo apt-get install -y libfontconfig1-dev libmpv1
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Build
+        run: cargo build --release --locked
 
-      - name: Build app & AppImage
-        run: npm run dist:linux
+      - name: Build AppImage
+        run: |
+          curl -fsSL -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy
+          mkdir -p release
+          # libmpv is loaded at runtime, so name it for linuxdeploy to bundle along with its libraries.
+          LDAI_OUTPUT="release/play-it-up-$VERSION.AppImage" OUTPUT="release/play-it-up-$VERSION.AppImage" \
+            ./linuxdeploy --appimage-extract-and-run --appdir AppDir \
+            -e target/release/play-it-up \
+            -l /usr/lib/x86_64-linux-gnu/libmpv.so.1 \
+            -d packaging/linux/play-it-up.desktop \
+            -i packaging/linux/play-it-up.png \
+            --output appimage
 
-      - name: Upload Linux artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: linux-appimage
-          path: |
-            release/*.AppImage
-            release/latest-linux.yml
+          path: release/*.AppImage
           if-no-files-found: error
 
   publish:
-    needs: [build-windows, build-linux]
+    needs: [version, build-windows, build-linux]
     runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - name: Checkout tag
         uses: actions/checkout@v4
@@ -102,6 +141,19 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      # 0.3.x (Electron) installs update through electron-updater, which reads these feeds.
+      - name: Write update feeds for 0.3.x installs
+        working-directory: release-assets
+        run: |
+          feed() {
+            sha="$(openssl dgst -sha512 -binary "$1" | base64 -w0)"
+            size="$(stat -c %s "$1")"
+            printf 'version: %s\nfiles:\n  - url: %s\n    sha512: %s\n    size: %s\npath: %s\nsha512: %s\nreleaseDate: %s\n' \
+              "$VERSION" "$1" "$sha" "$size" "$1" "$sha" "'$(date -u +%Y-%m-%dT%H:%M:%S.000Z)'" > "$2"
+          }
+          feed "Play-It-Up-Setup-$VERSION.exe" latest.yml
+          feed "play-it-up-$VERSION.AppImage" latest-linux.yml
 
       - name: Write release notes from tag annotation
         run: |

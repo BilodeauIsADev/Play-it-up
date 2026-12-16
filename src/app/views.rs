@@ -1,0 +1,273 @@
+//! Turning core data into the structs the Slint UI shows.
+
+use crate::core::model::{Channel, EpgEntry, SeriesInfo, StreamKind};
+use crate::{Hero, Item, NowInfo, Program};
+use chrono::{Local, TimeZone};
+use slint::{Color, ModelRc, VecModel};
+
+pub fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(v))
+}
+
+/// "Arena Sports 1" -> "AS1", "US: ESPN HD" -> "EH": initials after any "XX:" / "XX |" prefix.
+pub fn monogram(name: &str) -> String {
+    let name = name.rsplit(['|', ':']).next().unwrap_or(name);
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mono: String = match words.as_slice() {
+        [] => String::new(),
+        [one] => one.chars().take(3).collect(),
+        many => many.iter().take(3).filter_map(|w| w.chars().next()).collect(),
+    };
+    mono.to_uppercase()
+}
+
+const TINTS: [u32; 10] = [0x0a7a3d, 0xb3261e, 0x8a5a00, 0x6d28d9, 0x0369a1, 0x0f766e, 0x7c3aed, 0xbe185d, 0x1d4ed8, 0x9a3412];
+
+pub fn tint(name: &str) -> Color {
+    let h = name.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    Color::from_argb_encoded(0xff000000 | TINTS[(h % TINTS.len() as u64) as usize])
+}
+
+fn year(date: &Option<String>) -> Option<String> {
+    let d = date.as_deref()?.trim();
+    (d.len() >= 4 && d[..4].chars().all(|c| c.is_ascii_digit())).then(|| d[..4].to_string())
+}
+
+pub fn rating(r: &Option<String>) -> String {
+    match r.as_deref().and_then(|r| r.trim().parse::<f32>().ok()) {
+        Some(v) if v > 0.0 => format!("{v:.1}"),
+        _ => String::new(),
+    }
+}
+
+pub fn kind_of(ch: &Channel) -> i32 {
+    match ch.kind {
+        StreamKind::Live => 0,
+        StreamKind::Movie => 1,
+        StreamKind::Series if ch.url.is_empty() => 2,
+        StreamKind::Series => 3,
+    }
+}
+
+pub fn item(ch: &Channel) -> Item {
+    let fallback = match kind_of(ch) {
+        0 => "Live",
+        1 => "Movie",
+        2 => "TV Show",
+        _ => "Episode",
+    };
+    let sub = match ch.kind {
+        StreamKind::Live => ch.group.clone(),
+        _ => year(&ch.release_date).or_else(|| ch.group.clone()),
+    };
+    Item {
+        id: ch.id.as_str().into(),
+        title: ch.name.as_str().into(),
+        sub: sub.filter(|s| !s.trim().is_empty()).as_deref().unwrap_or(fallback).into(),
+        art: ch.logo.as_deref().unwrap_or_default().trim().into(),
+        mono: monogram(&ch.name).into(),
+        tint: tint(&ch.name),
+        kind: kind_of(ch),
+        rating: rating(&ch.rating).into(),
+        num: ch.number.map(|n| n.to_string()).unwrap_or_default().into(),
+    }
+}
+
+pub fn hero(ch: &Channel) -> Hero {
+    let kind = kind_of(ch);
+    let mut meta: Vec<String> = Vec::new();
+    meta.extend(year(&ch.release_date));
+    meta.extend(ch.group.clone().filter(|g| !g.trim().is_empty()));
+    let r = rating(&ch.rating);
+    if !r.is_empty() {
+        meta.push(format!("★ {r}"));
+    }
+    Hero {
+        show: true,
+        item: item(ch),
+        eyebrow: match kind {
+            0 => "ON NOW",
+            1 => "FEATURED MOVIE",
+            _ => "FEATURED SERIES",
+        }
+        .into(),
+        meta: meta.join("  ·  ").into(),
+        plot: ch.plot.as_deref().unwrap_or_default().trim().into(),
+        cta: match kind {
+            0 => "Watch Live",
+            2 => "View Episodes",
+            _ => "Watch Now",
+        }
+        .into(),
+    }
+}
+
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+pub fn hhmm(ms: i64) -> String {
+    Local.timestamp_millis_opt(ms).single().map(|t| t.format("%H:%M").to_string()).unwrap_or_default()
+}
+
+/// "43 min left", "2 h 5 min left".
+pub fn left_text(ms: i64) -> String {
+    let min = (ms.max(0) + 59_999) / 60_000;
+    if min >= 60 { format!("{} h {} min left", min / 60, min % 60) } else { format!("{min} min left") }
+}
+
+pub fn now_info(entries: &[EpgEntry], now: i64) -> NowInfo {
+    match entries.iter().find(|e| e.start <= now && now < e.end) {
+        Some(e) => NowInfo {
+            title: e.title.as_str().into(),
+            time: format!("{} – {}", hhmm(e.start), hhmm(e.end)).into(),
+            left: left_text(e.end - now).into(),
+            desc: e.description.as_deref().unwrap_or_default().into(),
+            progress: (now - e.start) as f32 / (e.end - e.start).max(1) as f32,
+        },
+        None => NowInfo { progress: -1.0, ..Default::default() },
+    }
+}
+
+pub const GUIDE_SPAN_MS: i64 = 2 * 60 * 60 * 1000;
+const HALF_HOUR_MS: i64 = 30 * 60 * 1000;
+
+/// The guide shows two hours from the last half hour; local half hours line up with UTC ones
+/// except in rare 15/45-minute-offset zones, where labels still read correctly.
+pub fn guide_start(now: i64) -> i64 {
+    now - now.rem_euclid(HALF_HOUR_MS)
+}
+
+pub fn guide_times(start: i64) -> Vec<slint::SharedString> {
+    (0..4).map(|i| hhmm(start + i * HALF_HOUR_MS).into()).collect()
+}
+
+pub fn programs(entries: &[EpgEntry], start: i64, now: i64) -> Vec<Program> {
+    let end = start + GUIDE_SPAN_MS;
+    entries
+        .iter()
+        .filter(|e| e.end > start && e.start < end && e.end > e.start)
+        .map(|e| {
+            let (a, b) = (e.start.max(start), e.end.min(end));
+            let on = e.start <= now && now < e.end;
+            Program {
+                title: e.title.as_str().into(),
+                time: format!("{} – {}", hhmm(e.start), hhmm(e.end)).into(),
+                x: (a - start) as f32 / GUIDE_SPAN_MS as f32,
+                w: (b - a) as f32 / GUIDE_SPAN_MS as f32,
+                now: on,
+                done: if on { (now - a) as f32 / (b - a).max(1) as f32 } else { 0.0 },
+            }
+        })
+        .collect()
+}
+
+/// Regular seasons ascending, then specials; with the label to show.
+pub fn seasons(info: &SeriesInfo) -> Vec<(i64, String)> {
+    let mut list: Vec<(bool, i64, String)> = info
+        .seasons
+        .iter()
+        .map(|s| {
+            let label = s.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("Season {}", s.season_number));
+            let special = s.season_number <= 0 || label.to_lowercase().contains("special");
+            (special, s.season_number, label)
+        })
+        .collect();
+    list.sort_by_key(|(special, n, _)| (*special, *n));
+    list.into_iter().map(|(_, n, l)| (n, l)).collect()
+}
+
+/// Season 1 if there is one, else the first regular season, else the first.
+pub fn default_season(list: &[(i64, String)]) -> usize {
+    list.iter().position(|(n, _)| *n == 1).unwrap_or(0)
+}
+
+/// Providers often name episodes "Show – S01E02 – Title"; keep just "Title".
+pub fn episode_title(show: &str, title: &str) -> String {
+    let sep = |c: char| !c.is_alphanumeric();
+    let mut t = title.trim();
+    if let Some(rest) = t.get(..show.len()).filter(|p| !show.is_empty() && p.eq_ignore_ascii_case(show)).map(|_| &t[show.len()..])
+        && rest.starts_with(sep)
+    {
+        t = rest.trim_start_matches(sep);
+    }
+    // A leading "S01E02" / "s1 e2" token.
+    let b = t.as_bytes();
+    let digits = |i: usize| b[i..].iter().take_while(|c| c.is_ascii_digit()).count();
+    if b.len() > 3 && b[0].eq_ignore_ascii_case(&b'S') && digits(1) > 0 {
+        let mut i = 1 + digits(1);
+        while i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+        if i < b.len() && b[i].eq_ignore_ascii_case(&b'E') && digits(i + 1) > 0 {
+            t = t[i + 1 + digits(i + 1)..].trim_start_matches(sep);
+        }
+    }
+    if t.is_empty() { title.trim().to_string() } else { t.to_string() }
+}
+
+/// "4:05", "1:02:03".
+pub fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::model::Season;
+
+    #[test]
+    fn monograms() {
+        assert_eq!(monogram("Arena Sports 1"), "AS1");
+        assert_eq!(monogram("US: ESPN HD"), "EH");
+        assert_eq!(monogram("CNN"), "CNN");
+        assert_eq!(monogram("|UK| bbc one"), "BO");
+        assert_eq!(monogram(""), "");
+    }
+
+    #[test]
+    fn guide_geometry() {
+        let start = guide_start(1_700_000_000_000);
+        assert_eq!(start % HALF_HOUR_MS, 0);
+        let min = 60_000;
+        let e = |a: i64, b: i64| EpgEntry { channel_id: "c".into(), title: "t".into(), description: None, start: start + a * min, end: start + b * min };
+        // Starts before the window, runs into it, and is on now.
+        let p = programs(&[e(-30, 60), e(60, 200), e(300, 400)], start, start + 45 * min);
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[0].x, p[0].w), (0.0, 0.5));
+        assert!(p[0].now && (p[0].done - 0.75).abs() < 1e-6);
+        assert_eq!((p[1].x, p[1].w), (0.5, 0.5));
+        assert!(!p[1].now);
+        assert_eq!(now_info(&[e(30, 90)], start + 60 * min).left, "30 min left");
+        assert!(now_info(&[], 0).progress < 0.0);
+    }
+
+    #[test]
+    fn season_order_and_text() {
+        let s = |n, name: Option<&str>| Season { season_number: n, name: name.map(Into::into), episode_count: 1 };
+        let info = SeriesInfo {
+            series_id: "1".into(),
+            name: "x".into(),
+            cover: None,
+            plot: None,
+            rating: None,
+            release_date: None,
+            genre: None,
+            seasons: vec![s(2, None), s(0, Some("Specials")), s(1, Some(""))],
+            episodes: Default::default(),
+        };
+        let list = seasons(&info);
+        assert_eq!(list.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 0]);
+        assert_eq!(list[0].1, "Season 1");
+        assert_eq!(default_season(&list), 0);
+        assert_eq!(episode_title("Glasshouse", "Glasshouse – S01E01 – Chapter 1"), "Chapter 1");
+        assert_eq!(episode_title("X", "s2 e10 - The End"), "The End");
+        assert_eq!(episode_title("Glass", "Glasshouse"), "Glasshouse");
+        assert_eq!(episode_title("Show", "Show - S01E01"), "Show - S01E01");
+        assert_eq!(episode_title("", "Pilot"), "Pilot");
+        assert_eq!(clock(3723.0), "1:02:03");
+        assert_eq!(clock(65.0), "1:05");
+        assert_eq!(left_text(3_900_000), "1 h 5 min left");
+    }
+}

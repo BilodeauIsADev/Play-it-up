@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Play It Up
+Comment=Watch live TV, movies and series from your IPTV provider
+Exec=play-it-up
+Icon=play-it-up
+Categories=AudioVideo;Video;Player;TV;
+Terminal=false

@@ -1,0 +1,612 @@
+import { Theme, Icons } from "theme.slint";
+import { App, NowInfo, Player, Track, Win } from "state.slint";
+import { Bar, Btn, LiveChip, Plate, RoundBtn, Slider, WideCard, Hit, CaptionButtons } from "kit.slint";
+
+component TrackRow inherits Hit {
+    in property <string> text;
+    in property <bool> on;
+    label: self.text;
+    height: 36px;
+    radius: 8px;
+    accessible-checkable: true;
+    accessible-checked: self.on;
+    Rectangle {
+        border-radius: 8px;
+        background: root.hover ? Theme.wash : transparent;
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 10px;
+        Image {
+            source: Icons.check;
+            colorize: root.on ? Theme.ink : transparent;
+            width: 14px;
+        }
+
+        Text {
+            text: root.text;
+            color: Theme.ink;
+            font-size: 14px;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+}
+
+component TrackMenu inherits Rectangle {
+    in property <string> title;
+    in property <[Track]> tracks;
+    callback picked(string);
+    width: 300px;
+    height: lay.preferred-height;
+    border-radius: 14px;
+    background: #1c1c1ef2;
+    drop-shadow-blur: 30px;
+    drop-shadow-color: #00000099;
+    lay := VerticalLayout {
+        padding: 8px;
+        HorizontalLayout {
+            padding-left: 10px;
+            Text {
+                text: root.title;
+                color: Theme.ink4;
+                font-size: 12px;
+                font-weight: 600;
+                letter-spacing: 1.4px;
+                height: 32px;
+                vertical-alignment: center;
+            }
+        }
+
+        for t in root.tracks: TrackRow {
+            text: t.label;
+            on: t.on;
+            clicked => {
+                root.picked(t.id);
+            }
+        }
+        if root.tracks.length == 0: HorizontalLayout {
+            padding-left: 10px;
+            Text {
+                text: "None available";
+                color: Theme.ink3;
+                font-size: 14px;
+                height: 36px;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+export component PlayerPage inherits Rectangle {
+    private property <int> idle;
+    private property <int> menu;
+    private property <bool> strip-open;
+    private property <NowInfo> now: App.now-on(Player.item.id, App.epg-epoch, App.clock);
+    private property <bool> chrome: self.idle < 3 || Player.paused || Player.buffering || Player.error != "" || self.menu != 0 || self.strip-open;
+    // Room for the caption buttons when the app draws its own title bar.
+    private property <bool> caption: Win.custom && !Player.fullscreen;
+    private property <length> top: self.caption ? 40px : 24px;
+    background: #000;
+    function poke() {
+        root.idle = 0;
+    }
+    Image {
+        source: Player.video;
+        width: root.width;
+        height: root.height;
+        image-fit: contain;
+    }
+
+    if Player.own-window && Player.error == "": VerticalLayout {
+        width: min(520px, root.width - 96px);
+        height: self.preferred-height;
+        spacing: 10px;
+        Text {
+            text: "Playing in the mpv window";
+            color: #fff;
+            font-size: 22px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: "Use these controls or mpv's own. Switch back in Settings › Player.";
+            color: Theme.ink2;
+            font-size: 14px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+    }
+
+    Timer {
+        interval: 1s;
+        running: Player.active && !Player.mini;
+        triggered => {
+            root.idle += 1;
+        }
+    }
+
+    TouchArea {
+        mouse-cursor: root.chrome ? MouseCursor.default : MouseCursor.none;
+        // `moved` only fires while pressed; hover moves update mouse-x/y.
+        changed mouse-x => {
+            root.poke();
+        }
+        changed mouse-y => {
+            root.poke();
+        }
+        clicked => {
+            root.poke();
+            root.menu = 0;
+        }
+        double-clicked => {
+            Player.set-fullscreen(!Player.fullscreen);
+        }
+    }
+
+    if Player.buffering && Player.error == "": Rectangle {
+        width: 132px;
+        height: 40px;
+        border-radius: 20px;
+        background: #000000a6;
+        Text {
+            text: "Buffering…";
+            color: #fff;
+            font-size: 14px;
+            font-weight: 600;
+        }
+    }
+    if Player.error != "": Rectangle {
+        background: #000000b3;
+    }
+    if Player.error != "": VerticalLayout {
+        width: min(520px, root.width - 96px);
+        height: self.preferred-height;
+        spacing: 12px;
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Image {
+                source: Icons.warn;
+                colorize: #ff6961;
+                width: 36px;
+                height: 36px;
+            }
+        }
+
+        Text {
+            text: "Can't play this stream";
+            color: #fff;
+            font-size: 22px;
+            font-weight: 700;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: Player.error;
+            color: Theme.ink2;
+            font-size: 14px;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+        }
+
+        HorizontalLayout {
+            alignment: center;
+            padding-top: 6px;
+            Btn {
+                text: "Try again";
+                icon: Icons.refresh;
+                clicked => {
+                    Player.retry();
+                }
+            }
+        }
+    }
+    Rectangle {
+        opacity: root.chrome ? 1 : 0;
+        animate opacity { duration: 220ms; }
+        Rectangle {
+            background: @linear-gradient(180deg, #000000b3 0%, #00000000 22%, #00000000 45%, #000000e0 100%);
+        }
+
+        // Top: back, what's playing, tracks.
+        HorizontalLayout {
+            x: 32px;
+            y: root.top;
+            width: root.width - 64px;
+            height: 44px;
+            spacing: 14px;
+            RoundBtn {
+                icon: Icons.back;
+                label: "Back to browsing";
+                clicked => {
+                    Player.minimize();
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Plate {
+                    item: Player.item;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: Player.live && root.now.progress >= 0 ? root.now.title : Player.item.title;
+                    color: #fff;
+                    font-size: 16px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+
+                Text {
+                    text: Player.live && root.now.progress >= 0 ? Player.item.title : Player.item.sub;
+                    color: Theme.ink2;
+                    font-size: 13px;
+                    overflow: elide;
+                }
+            }
+
+            RoundBtn {
+                icon: Icons.cc;
+                label: "Subtitles";
+                clicked => {
+                    root.poke();
+                    root.menu = root.menu == 2 ? 0 : 2;
+                }
+            }
+
+            RoundBtn {
+                icon: Icons.audio;
+                label: "Audio track";
+                clicked => {
+                    root.poke();
+                    root.menu = root.menu == 1 ? 0 : 1;
+                }
+            }
+        }
+
+        if root.menu == 1: TrackMenu {
+            x: root.width - 32px - self.width;
+            y: root.top + 56px;
+            title: "AUDIO";
+            tracks: Player.audio;
+            picked(id) => {
+                Player.pick-audio(id);
+                root.menu = 0;
+            }
+        }
+        if root.menu == 2: TrackMenu {
+            x: root.width - 32px - self.width;
+            y: root.top + 56px;
+            title: "SUBTITLES";
+            tracks: Player.subs;
+            picked(id) => {
+                Player.pick-sub(id);
+                root.menu = 0;
+            }
+        }
+
+        // Bottom: channel strip, progress, transport.
+        bottom := VerticalLayout {
+            x: 48px;
+            width: root.width - 96px;
+            height: self.preferred-height;
+            y: root.height - self.height - 32px;
+            spacing: 0;
+            if root.strip-open && Player.live: VerticalLayout {
+                spacing: 12px;
+                padding-bottom: 28px;
+                Text {
+                    text: "ON OTHER CHANNELS";
+                    color: Theme.ink2;
+                    font-size: 13px;
+                    font-weight: 600;
+                    letter-spacing: 1.8px;
+                }
+
+                Rectangle {
+                    height: (bottom.width - 5 * 16px) / 6 * 9 / 16 + 64px;
+                    for it[i] in Player.strip: WideCard {
+                        x: i * (bottom.width + 16px) / 6;
+                        y: 0;
+                        width: (bottom.width - 5 * 16px) / 6;
+                        item: it;
+                        selected: it.id == Player.item.id;
+                        clicked => {
+                            App.activate(it);
+                        }
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 14px;
+                height: 20px;
+                if Player.live: VerticalLayout {
+                    alignment: center;
+                    LiveChip {
+                        solid: true;
+                    }
+                }
+                if Player.live: Text {
+                    text: root.now.progress >= 0 ? root.now.time : "";
+                    color: Theme.ink2;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+                if Player.live: VerticalLayout {
+                    alignment: center;
+                    Bar {
+                        height: 5px;
+                        value: root.now.progress >= 0 ? root.now.progress : 1;
+                    }
+                }
+                if Player.live: Text {
+                    text: root.now.left;
+                    color: Theme.ink2;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+                if !Player.live: Text {
+                    text: Player.pos-text;
+                    color: Theme.ink2;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+                if !Player.live: Slider {
+                    label: "Seek";
+                    value: Player.position;
+                    maximum: max(1, Player.duration);
+                    changed => {
+                        root.poke();
+                    }
+                    committed(v) => {
+                        Player.seek(v);
+                    }
+                }
+                if !Player.live: Text {
+                    text: Player.dur-text;
+                    color: Theme.ink2;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+            }
+
+            HorizontalLayout {
+                padding-top: 18px;
+                height: 82px;
+                HorizontalLayout {
+                    width: (bottom.width - 300px) / 2;
+                    spacing: 10px;
+                    alignment: start;
+                    RoundBtn {
+                        glass: false;
+                        icon: Player.muted || Player.volume == 0 ? Icons.mute : Icons.vol;
+                        label: Player.muted ? "Unmute" : "Mute";
+                        clicked => {
+                            Player.toggle-mute();
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        Slider {
+                            width: 110px;
+                            label: "Volume";
+                            value: Player.muted ? 0 : Player.volume;
+                            changed(v) => {
+                                root.poke();
+                                Player.set-volume(v);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    width: 300px;
+                    spacing: 28px;
+                    alignment: center;
+                    VerticalLayout {
+                        alignment: center;
+                        RoundBtn {
+                            glass: false;
+                            icon: Player.live ? Icons.prev : Icons.rewind;
+                            icon-size: 24px;
+                            label: Player.live ? "Previous channel" : "Back 10 seconds";
+                            clicked => {
+                                if (Player.live) {
+                                    Player.step(-1);
+                                } else {
+                                    Player.seek-by(-10);
+                                }
+                            }
+                        }
+                    }
+
+                    RoundBtn {
+                        size: 64px;
+                        icon-size: 24px;
+                        fill: Theme.ink;
+                        ink: #000;
+                        icon: Player.paused ? Icons.play : Icons.pause;
+                        label: Player.paused ? "Play" : "Pause";
+                        clicked => {
+                            Player.toggle();
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+                        RoundBtn {
+                            glass: false;
+                            icon: Player.live ? Icons.next : Icons.forward;
+                            icon-size: 24px;
+                            label: Player.live ? "Next channel" : "Forward 10 seconds";
+                            clicked => {
+                                if (Player.live) {
+                                    Player.step(1);
+                                } else {
+                                    Player.seek-by(10);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    width: (bottom.width - 300px) / 2;
+                    spacing: 6px;
+                    alignment: end;
+                    RoundBtn {
+                        glass: false;
+                        icon: Icons.stop;
+                        label: "Stop";
+                        clicked => {
+                            Player.stop();
+                        }
+                    }
+                    if Player.live: RoundBtn {
+                        glass: root.strip-open;
+                        icon: Icons.list;
+                        label: root.strip-open ? "Hide channels" : "Show channels";
+                        clicked => {
+                            root.strip-open = !root.strip-open;
+                        }
+                    }
+                    RoundBtn {
+                        glass: false;
+                        icon: Player.fullscreen ? Icons.unfull : Icons.full;
+                        label: Player.fullscreen ? "Exit full screen" : "Full screen";
+                        clicked => {
+                            Player.set-fullscreen(!Player.fullscreen);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.caption: WindowMoveArea {
+        y: 0;
+        width: root.width - 138px;
+        height: 32px;
+    }
+    if root.caption && root.chrome: CaptionButtons {
+        x: root.width - self.width;
+        y: 0;
+    }
+}
+
+export component MiniPlayer inherits Rectangle {
+    private property <bool> hover: video-ta.has-hover;
+    width: 380px;
+    height: self.width * 9 / 16 + 68px;
+    border-radius: 14px;
+    background: #1c1c1e;
+    drop-shadow-blur: 40px;
+    drop-shadow-color: #000000cc;
+    clip: true;
+    Rectangle {
+        y: 0;
+        height: root.width * 9 / 16;
+        background: #000;
+        Image {
+            source: Player.video;
+            width: parent.width;
+            height: parent.height;
+            image-fit: contain;
+        }
+
+        if Player.own-window: Text {
+            text: "In the mpv window";
+            color: Theme.ink3;
+            font-size: 13px;
+        }
+        video-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => {
+                Player.expand();
+            }
+        }
+
+        if root.hover: Rectangle {
+            background: #00000066;
+            Image {
+                source: Icons.expand;
+                colorize: #fff;
+                width: 28px;
+                height: 28px;
+            }
+        }
+        if Player.buffering: Text {
+            text: "Buffering…";
+            color: #fff;
+            font-size: 13px;
+            font-weight: 600;
+        }
+    }
+
+    HorizontalLayout {
+        y: root.width * 9 / 16;
+        height: 68px;
+        padding-left: 16px;
+        padding-right: 10px;
+        spacing: 4px;
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: Player.item.title;
+                color: #fff;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            Text {
+                text: Player.error != "" ? Player.error : Player.buffering ? "Buffering…" : Player.live ? "Live" : Player.pos-text + " / " + Player.dur-text;
+                color: Player.error != "" ? #ff6961 : Theme.ink3;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            RoundBtn {
+                glass: false;
+                icon: Player.error != "" ? Icons.refresh : Player.paused ? Icons.play : Icons.pause;
+                icon-size: 18px;
+                label: Player.error != "" ? "Try again" : Player.paused ? "Play" : "Pause";
+                clicked => {
+                    if (Player.error != "") {
+                        Player.retry();
+                    } else {
+                        Player.toggle();
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            RoundBtn {
+                glass: false;
+                icon: Icons.close;
+                icon-size: 18px;
+                label: "Stop";
+                clicked => {
+                    Player.stop();
+                }
+            }
+        }
+    }
+}

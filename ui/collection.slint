@@ -1,0 +1,179 @@
+import { Theme, Icons } from "theme.slint";
+import { App, Item } from "state.slint";
+import { CardGrid, Notice, RoundBtn } from "kit.slint";
+import { GuideRow } from "live.slint";
+
+component Section inherits VerticalLayout {
+    in property <string> title;
+    in property <[Item]> items;
+    in property <bool> posters;
+    in property <bool> list;
+    spacing: 14px;
+    Text {
+        text: root.title;
+        color: Theme.ink;
+        font-size: 22px;
+        font-weight: 700;
+        letter-spacing: -0.44px;
+    }
+
+    if !root.list: CardGrid {
+        items: root.items;
+        posters: root.posters;
+    }
+    if root.list: VerticalLayout {
+        for it in root.items: GuideRow {
+            item: it;
+            chan-w: 280px;
+            clicked => {
+                App.activate(it);
+            }
+        }
+    }
+}
+
+component Sections inherits VerticalLayout {
+    in property <[Item]> live;
+    in property <[Item]> vod;
+    spacing: 44px;
+    if root.live.length > 0: Section {
+        title: "Channels";
+        items: root.live;
+        list: App.channel-list;
+    }
+    if root.vod.length > 0: Section {
+        title: "Movies & Shows";
+        items: root.vod;
+        posters: true;
+    }
+}
+
+export component FavoritesPage inherits Rectangle {
+    private property <int> total: App.fav-live.length + App.fav-vod.length;
+    if self.total == 0: Notice {
+        title: "No favorites yet";
+        text: "Tap the heart on any channel, movie or show to keep it here.";
+    }
+    if self.total > 0: Flickable {
+        x: 0;
+        y: 0;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: root.width;
+            padding-left: Theme.margin;
+            padding-right: Theme.margin;
+            padding-top: 104px;
+            padding-bottom: 64px;
+            spacing: 8px;
+            Text {
+                text: "Your Favorites";
+                color: Theme.ink;
+                font-size: 48px;
+                font-weight: 700;
+                letter-spacing: -1.6px;
+            }
+
+            Text {
+                text: root.total == 1 ? "1 saved title" : root.total + " saved titles";
+                color: Theme.ink3;
+                font-size: 15px;
+            }
+
+            Rectangle {
+                height: 28px;
+            }
+
+            Sections {
+                live: App.fav-live;
+                vod: App.fav-vod;
+            }
+        }
+    }
+}
+
+export component SearchPage inherits Rectangle {
+    in-out property <bool> active;
+    changed active => {
+        if (self.active) {
+            input.focus();
+        }
+    }
+    Flickable {
+        x: 0;
+        y: 0;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: root.width;
+            padding-left: Theme.margin;
+            padding-right: Theme.margin;
+            padding-top: 104px;
+            padding-bottom: 64px;
+            spacing: 12px;
+            Rectangle {
+                height: 64px;
+                border-radius: 32px;
+                background: Theme.wash;
+                border-width: 1px;
+                border-color: input.has-focus ? #ffffff59 : transparent;
+                Image {
+                    x: 24px;
+                    source: Icons.search;
+                    colorize: Theme.ink2;
+                    width: 22px;
+                    height: 22px;
+                }
+
+                input := TextInput {
+                    x: 60px;
+                    width: parent.width - 120px;
+                    height: parent.height;
+                    vertical-alignment: center;
+                    color: Theme.ink;
+                    font-size: 20px;
+                    font-weight: 500;
+                    single-line: true;
+                    text: App.query;
+                    accessible-label: "Search";
+                    edited => {
+                        App.search(self.text);
+                    }
+                }
+
+                if input.text == "": Text {
+                    x: 60px;
+                    text: "Search channels, movies, TV shows…";
+                    color: #f5f5f766;
+                    font-size: 20px;
+                    font-weight: 500;
+                }
+                if input.text != "": RoundBtn {
+                    x: parent.width - 52px;
+                    size: 36px;
+                    icon-size: 16px;
+                    icon: Icons.close;
+                    label: "Clear search";
+                    clicked => {
+                        input.text = "";
+                        App.search("");
+                        input.focus();
+                    }
+                }
+            }
+
+            Text {
+                text: App.found-note;
+                color: Theme.ink3;
+                font-size: 14px;
+            }
+
+            Rectangle {
+                height: 20px;
+            }
+
+            Sections {
+                live: App.found-live;
+                vod: App.found-vod;
+            }
+        }
+    }
+}

@@ -1,0 +1,159 @@
+import { Theme, Icons } from "theme.slint";
+import { App, Episode, Hero } from "state.slint";
+import { Art, Backdrop, Hit, Notice, RoundBtn, Tab } from "kit.slint";
+import { HeroCopy } from "home.slint";
+
+component EpisodeCard inherits Hit {
+    in property <Episode> ep;
+    label: self.ep.title;
+    radius: 12px;
+    VerticalLayout {
+        spacing: 0;
+        alignment: start;
+        Rectangle {
+            height: root.width * 9 / 16;
+            border-radius: 12px;
+            clip: true;
+            Art {
+                item: { art: root.ep.art, title: root.ep.title, tint: #0f3b3a };
+                scale: 1;
+            }
+
+            Rectangle {
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: root.hover ? #ffffff59 : #ffffff14;
+                background: root.hover ? #00000033 : transparent;
+                if root.hover: Rectangle {
+                    width: 52px;
+                    height: 52px;
+                    border-radius: 26px;
+                    background: #f5f5f7;
+                    Image {
+                        source: Icons.play;
+                        colorize: #000;
+                        width: 20px;
+                        height: 20px;
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            height: 10px;
+        }
+
+        Text {
+            text: root.ep.title;
+            color: Theme.ink;
+            font-size: 15px;
+            font-weight: 600;
+            overflow: elide;
+        }
+
+        Text {
+            text: root.ep.sub;
+            color: Theme.ink3;
+            font-size: 13px;
+        }
+
+        Text {
+            text: root.ep.plot;
+            color: Theme.ink3;
+            font-size: 13px;
+            wrap: word-wrap;
+            overflow: elide;
+            height: 44px;
+            vertical-alignment: top;
+        }
+    }
+}
+
+export component SeriesPage inherits Rectangle {
+    private property <length> hero-h: max(480px, min(640px, self.height * 0.7));
+    private property <length> gap: 20px;
+    private property <length> inner: self.width - 2 * Theme.margin;
+    private property <int> cols: max(2, floor((self.inner + self.gap) / (280px + self.gap)));
+    private property <length> cw: (self.inner - (self.cols - 1) * self.gap) / self.cols;
+    private property <length> card-h: self.cw * 9 / 16 + 100px;
+    background: #000;
+    TouchArea { }
+
+    Flickable {
+        x: 0;
+
+        y: 0;
+        content-height: col.preferred-height;
+        col := VerticalLayout {
+            width: root.width;
+            padding-bottom: 64px;
+            Rectangle {
+                height: root.hero-h - 90px;
+                Backdrop {
+                    y: 0;
+                    height: root.hero-h;
+                    item: { art: App.series.art, title: App.series.item.title, tint: App.series.item.tint, kind: 2 };
+                }
+
+                HeroCopy {
+                    x: Theme.margin;
+                    y: 0;
+                    width: min(620px, root.width * 0.52);
+                    height: root.hero-h - 130px;
+                    hero: { item: App.series.item, eyebrow: "SERIES", meta: App.series.meta, plot: App.series.plot };
+                    cta: App.series.cta;
+                    act => {
+                        if (App.series.episodes.length > 0) {
+                            App.play-episode(App.series.episodes[0].id);
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                padding-left: Theme.margin;
+                padding-right: Theme.margin;
+                spacing: 20px;
+                if App.series.seasons.length > 0: HorizontalLayout {
+                    spacing: 4px;
+                    alignment: start;
+                    for s[i] in App.series.seasons: Tab {
+                        text: s;
+                        on: i == App.series.season;
+                        clicked => {
+                            App.pick-season(i);
+                        }
+                    }
+                }
+                if App.series.loading || App.series.error != "" || (App.series.episodes.length == 0): Notice {
+                    height: 160px;
+                    text: App.series.loading ? "Loading episodes…" : App.series.error != "" ? App.series.error : "No episodes found for this season.";
+                    error: App.series.error != "";
+                }
+                Rectangle {
+                    height: ceil(App.series.episodes.length / root.cols) * (root.card-h + 28px);
+                    for ep[i] in App.series.episodes: EpisodeCard {
+                        x: mod(i, root.cols) * (root.cw + root.gap);
+                        y: floor(i / root.cols) * (root.card-h + 28px);
+                        width: root.cw;
+                        height: root.card-h;
+                        ep: ep;
+                        clicked => {
+                            App.play-episode(ep.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    back := RoundBtn {
+        x: 32px;
+        y: 88px;
+        icon: Icons.back;
+        label: "Back";
+        clicked => {
+            App.close-series();
+        }
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "detector": {
+    "ignoreRules": [],
+    "ignoreFiles": [],
+    "ignoreValues": [
+      {
+        "rule": "cramped-padding",
+        "value": "*",
+        "files": [
+          "mocks/cinema.html"
+        ],
+        "createdAt": "2026-12-16T03:44:07.285Z",
+        "reason": "Claude: .win is a full-bleed app-window mock frame; hero art and top bar run edge to edge by design, text inside has 32-72px inset"
+      }
+    ]
+  }
+}

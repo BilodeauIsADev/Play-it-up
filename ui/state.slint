@@ -1,0 +1,267 @@
+// The contract between Rust and the UI: Rust fills these, the UI calls back.
+
+export enum Page { home, live, movies, shows, favorites, search, settings }
+
+// Anything that shows as a card. kind: 0 live, 1 movie, 2 show (opens episodes), 3 episode.
+export struct Item {
+    id: string,
+    title: string,
+    sub: string,
+    art: string,
+    mono: string,
+    tint: color,
+    kind: int,
+    rating: string,
+    num: string,
+}
+
+export struct Cat {
+    id: string,
+    name: string,
+    count: string,
+}
+
+// One programme in the live guide; x and w are fractions of the guide window.
+export struct Program {
+    title: string,
+    time: string,
+    x: float,
+    w: float,
+    now: bool,
+    done: float,
+}
+
+// What is on a live channel right now; progress < 0 means no guide data.
+export struct NowInfo {
+    title: string,
+    time: string,
+    left: string,
+    desc: string,
+    progress: float,
+}
+
+export struct Hero {
+    show: bool,
+    item: Item,
+    eyebrow: string,
+    meta: string,
+    plot: string,
+    cta: string,
+}
+
+// kind: 0 wide (16:9) cards, 1 posters.
+export struct Rail {
+    title: string,
+    link: string,
+    page: Page,
+    kind: int,
+    items: [Item],
+}
+
+export struct Listing {
+    cats: [Cat],
+    cat: int,
+    items: [Item],
+    loading: bool,
+    error: string,
+    // Shown instead of the grid when there is nothing to list.
+    empty: string,
+    filtered: bool,
+}
+
+export struct Episode {
+    id: string,
+    title: string,
+    sub: string,
+    plot: string,
+    art: string,
+}
+
+export struct Series {
+    open: bool,
+    item: Item,
+    meta: string,
+    plot: string,
+    art: string,
+    seasons: [string],
+    season: int,
+    episodes: [Episode],
+    cta: string,
+    loading: bool,
+    error: string,
+}
+
+// On Windows the app draws its own title bar, as the old app did; elsewhere the system frame stays.
+export global Win {
+    out property <bool> custom: Platform.os == OperatingSystemType.windows;
+    in-out property <bool> maximized;
+    in-out property <bool> minimized;
+    callback close();
+}
+
+export global App {
+    in-out property <Page> page: Page.home;
+    // 0 off, 1 A–Z, 2 Z–A
+    in property <int> sort;
+    in property <string> update-nudge;
+    in property <bool> ready;
+    in property <bool> has-sources;
+    in property <bool> has-xtream;
+
+    // Lazy data: bindings pass an epoch so they re-ask when new results land.
+    in property <int> image-epoch;
+    in property <int> epg-epoch;
+    in property <int> fav-epoch;
+    in property <int> clock;
+    pure callback image(string, int) -> image;
+    pure callback programs(string, int, int) -> [Program];
+    pure callback now-on(string, int, int) -> NowInfo;
+    pure callback is-fav(string, int) -> bool;
+    in property <[string]> guide-times;
+    in property <float> guide-now;
+    in property <string> guide-now-text;
+
+    in property <Hero> home-hero;
+    // Loading or error text for Home while it has no rails.
+    in property <string> home-note;
+    in property <[Rail]> rails;
+    in property <Listing> live;
+    in property <Listing> movies;
+    in property <Listing> shows;
+    in property <Hero> movies-hero;
+    in property <Hero> shows-hero;
+    // Live TV shows channel cards instead of the guide.
+    in-out property <bool> live-grid;
+    // Favorites and Search show channels as guide rows instead of cards.
+    in-out property <bool> channel-list;
+    // Favorites and search results, split into channels (wide cards) and titles (posters).
+    in property <[Item]> fav-live;
+    in property <[Item]> fav-vod;
+    in-out property <string> query;
+    in property <[Item]> found-live;
+    in property <[Item]> found-vod;
+    in property <string> found-note;
+    in property <Series> series;
+
+    callback navigate(Page);
+    callback activate(Item);
+    callback toggle-fav(string);
+    callback cycle-sort();
+    callback pick-cat(Page, int);
+    callback search(string);
+    callback pick-season(int);
+    callback close-series();
+    callback play-episode(string);
+    // Hovering a poster features it in the page hero.
+    callback feature(Page, string);
+}
+
+export struct Track {
+    id: string,
+    label: string,
+    on: bool,
+}
+
+export global Player {
+    in property <bool> active;
+    in property <bool> mini;
+    // Video is in mpv's own window; the app shows a placeholder and keeps its controls.
+    in property <bool> own-window;
+    in property <Item> item;
+    in property <bool> live;
+    in property <image> video;
+    in property <bool> paused;
+    in property <bool> buffering;
+    in property <string> error;
+    in property <float> position;
+    in property <float> duration;
+    in property <string> pos-text;
+    in property <string> dur-text;
+    in property <float> volume: 80;
+    in property <bool> muted;
+    in property <bool> fullscreen;
+    in property <[Track]> audio;
+    in property <[Track]> subs;
+    in property <[Item]> strip;
+
+    callback toggle();
+    callback stop();
+    callback retry();
+    callback seek(float);
+    callback seek-by(float);
+    callback set-volume(float);
+    callback toggle-mute();
+    callback set-fullscreen(bool);
+    callback minimize();
+    callback expand();
+    callback step(int);
+    callback pick-audio(string);
+    callback pick-sub(string);
+}
+
+export struct SourceRow {
+    id: string,
+    name: string,
+    kind: string,
+    sub: string,
+    status: string,
+    ok: bool,
+    busy: bool,
+    needs-password: bool,
+}
+
+export struct Opt {
+    code: string,
+    label: string,
+    on: bool,
+}
+
+// state: 0 idle, 1 checking, 2 available, 3 downloading, 4 ready to install, 5 not supported here
+export struct UpdateView {
+    state: int,
+    message: string,
+    version: string,
+    notes: string,
+    progress: float,
+}
+
+export global Prefs {
+    in property <string> version;
+    in property <[SourceRow]> sources;
+    in property <string> form-error;
+    in property <bool> saving;
+    in property <bool> libmpv-ok;
+    in property <string> libmpv-status;
+    in property <string> libmpv-help;
+    in property <int> hwdec;
+    in property <bool> cache: true;
+    in property <int> volume: 80;
+    in property <string> libmpv-path;
+    in property <bool> own-window;
+    in property <[Opt]> countries;
+    in property <[Opt]> languages;
+    in property <string> filter-summary;
+    in property <UpdateView> update;
+    // The add-source form is open; the top bar's + button opens it too.
+    in-out property <bool> adding;
+
+    // kind: "xtream" or "m3u"
+    callback add-source(string, string, string, string, string, string, string);
+    callback test-source(string);
+    callback refresh-source(string);
+    callback remove-source(string);
+    callback set-password(string, string);
+    callback set-hwdec(int);
+    callback set-cache(bool);
+    callback set-volume(int);
+    callback set-libmpv-path(string);
+    callback set-own-window(bool);
+    callback browse-libmpv();
+    callback reprobe();
+    callback toggle-country(string);
+    callback toggle-language(string);
+    callback clear-filters();
+    callback check-update();
+    callback download-update();
+    callback install-update();
+}
