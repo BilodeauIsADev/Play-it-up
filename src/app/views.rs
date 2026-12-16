@@ -1,18 +1,106 @@
 //! Turning core data into the structs the Slint UI shows.
 
-use crate::core::model::{Channel, EpgEntry, SeriesInfo, StreamKind};
+use crate::core::model::{Catalog, Channel, EpgEntry, SeriesInfo, StreamKind};
 use crate::{Hero, Item, NowInfo, Program};
 use chrono::{Local, TimeZone};
-use slint::{Color, ModelRc, VecModel};
+use slint::{Color, Model, ModelRc, ModelTracker, VecModel};
+use std::sync::Arc;
 
 pub fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
     ModelRc::new(VecModel::from(v))
 }
 
+/// A list page's rows, made into cards only when the UI shows them: a provider can have
+/// 180,000 movies, and a card struct for each would cost tens of MB.
+pub struct Rows {
+    pub cat: Arc<Catalog>,
+    pub idx: Vec<u32>,
+}
+
+impl Model for Rows {
+    type Data = Item;
+    fn row_count(&self) -> usize {
+        self.idx.len()
+    }
+    fn row_data(&self, row: usize) -> Option<Item> {
+        self.cat.channels.get(*self.idx.get(row)? as usize).map(item)
+    }
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &()
+    }
+}
+
+/// A leading "EN - ", "|EN| ", "NF| " style provider tag; for live channels only "XX|" / "XX:".
+/// Titles keep "XX:" ("CSI: Miami").
+fn tag_prefix(t: &str, live: bool) -> Option<&str> {
+    let (bracket, rest) = match t.strip_prefix(['|', '[', '(']) {
+        Some(r) => (true, r),
+        None => (false, t),
+    };
+    let n = rest.chars().take_while(|c| c.is_ascii_uppercase() || c.is_ascii_digit()).count();
+    let token = &rest[..n];
+    if !(2..=3).contains(&n) || !token.chars().any(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let mut after = &rest[n..];
+    let closed = bracket && after.starts_with(['|', ']', ')']);
+    if closed {
+        after = &after[1..];
+    } else if bracket {
+        return None;
+    }
+    let trimmed = after.trim_start();
+    let seps: &[char] = if live { &['|', ':'] } else { &['|', '-', '•', '◉'] };
+    let rest = match trimmed.strip_prefix(seps) {
+        Some(r) if r.starts_with(' ') || closed || live => r.trim_start(),
+        _ if closed && after.starts_with(' ') => trimmed,
+        _ => return None,
+    };
+    (!rest.is_empty()).then_some(rest)
+}
+
+/// Bracketed tags like "(FRENCH ONLY NO SUB)" or "[MULTI-SUB]": capitals, no year.
+fn is_tag(inner: &str) -> bool {
+    inner.chars().filter(|c| c.is_alphabetic()).count() >= 2 && !inner.chars().any(|c| c.is_lowercase())
+}
+
+/// The name to show: provider prefixes and shouty tags removed. "EN - Dune (4K)" -> "Dune".
+pub fn clean_title(name: &str, live: bool) -> String {
+    let mut t = name.trim();
+    for _ in 0..2 {
+        match tag_prefix(t, live) {
+            Some(rest) => t = rest,
+            None => break,
+        }
+    }
+    if live {
+        return t.to_string();
+    }
+    let mut out = String::with_capacity(t.len());
+    let mut rest = t;
+    while let Some(open) = rest.find(['(', '[']) {
+        let close = if rest.as_bytes()[open] == b'(' { ')' } else { ']' };
+        let Some(len) = rest[open + 1..].find(close) else { break };
+        let inner = &rest[open + 1..open + 1 + len];
+        out.push_str(&rest[..open]);
+        if !is_tag(inner) {
+            out.push_str(&rest[open..open + len + 2]);
+        }
+        rest = &rest[open + len + 2..];
+    }
+    out.push_str(rest);
+    let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if out.is_empty() { name.trim().to_string() } else { out }
+}
+
 /// "Arena Sports 1" -> "AS1", "US: ESPN HD" -> "EH": initials after any "XX:" / "XX |" prefix.
 pub fn monogram(name: &str) -> String {
     let name = name.rsplit(['|', ':']).next().unwrap_or(name);
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let mut words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // "24/7 BATMAN" is about Batman: skip leading number-only words when others follow.
+    if let Some(first) = words.iter().position(|w| w.chars().any(char::is_alphabetic)) {
+        words.drain(..first);
+    }
     let mono: String = match words.as_slice() {
         [] => String::new(),
         [one] => one.chars().take(3).collect(),
@@ -44,7 +132,7 @@ pub fn kind_of(ch: &Channel) -> i32 {
     match ch.kind {
         StreamKind::Live => 0,
         StreamKind::Movie => 1,
-        StreamKind::Series if ch.url.is_empty() => 2,
+        StreamKind::Series if ch.is_show() => 2,
         StreamKind::Series => 3,
     }
 }
@@ -56,20 +144,26 @@ pub fn item(ch: &Channel) -> Item {
         2 => "TV Show",
         _ => "Episode",
     };
+    let live = ch.kind == StreamKind::Live;
     let sub = match ch.kind {
         StreamKind::Live => ch.group.clone(),
+        // An episode's group is its show's name, as raw as the provider sent it.
+        _ if kind_of(ch) == 3 => ch.group.as_deref().map(|g| clean_title(g, false)),
         _ => year(&ch.release_date).or_else(|| ch.group.clone()),
     };
+    // Episodes are already named "S1 · E2 · Title" for the player.
+    let title = if kind_of(ch) == 3 { ch.name.clone() } else { clean_title(&ch.name, live) };
     Item {
         id: ch.id.as_str().into(),
-        title: ch.name.as_str().into(),
+        mono: monogram(&title).into(),
+        title: title.into(),
         sub: sub.filter(|s| !s.trim().is_empty()).as_deref().unwrap_or(fallback).into(),
         art: ch.logo.as_deref().unwrap_or_default().trim().into(),
-        mono: monogram(&ch.name).into(),
         tint: tint(&ch.name),
         kind: kind_of(ch),
         rating: rating(&ch.rating).into(),
         num: ch.number.map(|n| n.to_string()).unwrap_or_default().into(),
+        progress: 0.0,
     }
 }
 
@@ -183,7 +277,8 @@ pub fn default_season(list: &[(i64, String)]) -> usize {
 }
 
 /// Providers often name episodes "Show – S01E02 – Title"; keep just "Title".
-pub fn episode_title(show: &str, title: &str) -> String {
+/// None when nothing is left but the show name and episode code.
+pub fn episode_title(show: &str, title: &str) -> Option<String> {
     let sep = |c: char| !c.is_alphanumeric();
     let mut t = title.trim();
     if let Some(rest) = t.get(..show.len()).filter(|p| !show.is_empty() && p.eq_ignore_ascii_case(show)).map(|_| &t[show.len()..])
@@ -203,7 +298,8 @@ pub fn episode_title(show: &str, title: &str) -> String {
             t = t[i + 1 + digits(i + 1)..].trim_start_matches(sep);
         }
     }
-    if t.is_empty() { title.trim().to_string() } else { t.to_string() }
+    let t = clean_title(t, false);
+    (!t.is_empty() && !t.eq_ignore_ascii_case(show.trim())).then_some(t)
 }
 
 /// "4:05", "1:02:03".
@@ -223,7 +319,26 @@ mod tests {
         assert_eq!(monogram("US: ESPN HD"), "EH");
         assert_eq!(monogram("CNN"), "CNN");
         assert_eq!(monogram("|UK| bbc one"), "BO");
+        assert_eq!(monogram("24/7 BATMAN"), "BAT");
+        assert_eq!(monogram("24 7"), "27");
         assert_eq!(monogram(""), "");
+    }
+
+    #[test]
+    fn cleans_titles() {
+        assert_eq!(clean_title("EN - The Batman", false), "The Batman");
+        assert_eq!(clean_title("NF - Stranger Things (FRENCH ONLY NO SUB)", false), "Stranger Things");
+        assert_eq!(clean_title("|EN| Breaking Bad [MULTI-SUB]", false), "Breaking Bad");
+        assert_eq!(clean_title("EN| Dune (2021)", false), "Dune (2021)");
+        assert_eq!(clean_title("[EN] Heat", false), "Heat");
+        assert_eq!(clean_title("24 - Live Another Day", false), "24 - Live Another Day");
+        assert_eq!(clean_title("X-MEN - Apocalypse", false), "X-MEN - Apocalypse");
+        assert_eq!(clean_title("Up (Disney)", false), "Up (Disney)");
+        assert_eq!(clean_title("EN - ", false), "EN -");
+        assert_eq!(clean_title("CA| CBC TORONTO", true), "CBC TORONTO");
+        assert_eq!(clean_title("US: ESPN HD", true), "ESPN HD");
+        assert_eq!(clean_title("BBC - One", true), "BBC - One");
+        assert_eq!(clean_title("CSI: Miami", false), "CSI: Miami");
     }
 
     #[test]
@@ -261,11 +376,12 @@ mod tests {
         assert_eq!(list.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 2, 0]);
         assert_eq!(list[0].1, "Season 1");
         assert_eq!(default_season(&list), 0);
-        assert_eq!(episode_title("Glasshouse", "Glasshouse – S01E01 – Chapter 1"), "Chapter 1");
-        assert_eq!(episode_title("X", "s2 e10 - The End"), "The End");
-        assert_eq!(episode_title("Glass", "Glasshouse"), "Glasshouse");
-        assert_eq!(episode_title("Show", "Show - S01E01"), "Show - S01E01");
-        assert_eq!(episode_title("", "Pilot"), "Pilot");
+        assert_eq!(episode_title("Glasshouse", "Glasshouse – S01E01 – Chapter 1").unwrap(), "Chapter 1");
+        assert_eq!(episode_title("X", "s2 e10 - The End").unwrap(), "The End");
+        assert_eq!(episode_title("Glass", "Glasshouse").unwrap(), "Glasshouse");
+        assert_eq!(episode_title("Show", "Show - S01E01"), None);
+        assert_eq!(episode_title("Show", "Show"), None);
+        assert_eq!(episode_title("", "Pilot").unwrap(), "Pilot");
         assert_eq!(clock(3723.0), "1:02:03");
         assert_eq!(clock(65.0), "1:05");
         assert_eq!(left_text(3_900_000), "1 h 5 min left");

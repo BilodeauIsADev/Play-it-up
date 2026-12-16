@@ -327,15 +327,15 @@ impl Mpv {
                 if kind != "audio" && kind != "sub" {
                     return None;
                 }
-                let lang = p("lang").unwrap_or_default();
-                let title = p("title").unwrap_or_default();
                 let id = p("id")?;
-                let label = match (lang.is_empty(), title.is_empty()) {
-                    (false, false) => format!("{} · {title}", lang.to_uppercase()),
-                    (false, true) => lang.to_uppercase(),
-                    (true, false) => title,
-                    (true, true) => format!("Track {id}"),
-                };
+                let label = track_label(
+                    &id,
+                    &kind,
+                    &p("lang").unwrap_or_default(),
+                    &p("title").unwrap_or_default(),
+                    &p("codec").unwrap_or_default(),
+                    p("demux-channel-count").and_then(|n| n.parse().ok()),
+                );
                 Some((id, kind, label, p("selected").as_deref() == Some("yes")))
             })
             .collect()
@@ -437,6 +437,28 @@ fn event_loop(weak: std::sync::Weak<Shared>, on_event: impl Fn(Event)) {
     }
 }
 
+/// "ENG · AAC 5.1"; IPTV tracks often have no language or title, so the format tells them apart.
+fn track_label(id: &str, kind: &str, lang: &str, title: &str, codec: &str, channels: Option<u32>) -> String {
+    let name = match (lang.is_empty(), title.is_empty()) {
+        (false, false) => format!("{} · {title}", lang.to_uppercase()),
+        (false, true) => lang.to_uppercase(),
+        (true, false) => title.to_string(),
+        (true, true) => format!("{} {id}", if kind == "audio" { "Track" } else { "Subtitles" }),
+    };
+    if kind != "audio" {
+        return name;
+    }
+    let layout = channels.map(|n| match n {
+        1 => "Mono".to_string(),
+        2 => "Stereo".to_string(),
+        6 => "5.1".to_string(),
+        8 => "7.1".to_string(),
+        n => format!("{n} ch"),
+    });
+    let detail: Vec<String> = [Some(codec.to_uppercase()).filter(|c| !c.is_empty()), layout].into_iter().flatten().collect();
+    if detail.is_empty() { name } else { format!("{name} · {}", detail.join(" ")) }
+}
+
 /// Draws mpv frames into a GL texture. Lives on the UI (GL) thread.
 pub struct Renderer {
     mpv: Mpv,
@@ -521,6 +543,13 @@ impl Drop for Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn labels_tracks() {
+        assert_eq!(super::track_label("1", "audio", "", "", "aac", Some(6)), "Track 1 · AAC 5.1");
+        assert_eq!(super::track_label("2", "audio", "eng", "", "", None), "ENG");
+        assert_eq!(super::track_label("3", "sub", "", "", "subrip", None), "Subtitles 3");
+    }
+
     #[test]
     fn spots_software_gl() {
         assert!(super::is_software_gl("llvmpipe (LLVM 21.1.8, 256 bits)"));

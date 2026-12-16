@@ -45,6 +45,14 @@ component SourceCard inherits Rectangle {
     private property <bool> confirm;
     private property <string> pass;
     border-radius: 14px;
+    // An armed Delete disarms itself if not confirmed soon.
+    Timer {
+        interval: 4s;
+        running: root.confirm;
+        triggered => {
+            root.confirm = false;
+        }
+    }
     background: Theme.faint;
     height: lay.preferred-height;
     lay := VerticalLayout {
@@ -99,6 +107,17 @@ component SourceCard inherits Rectangle {
                 VerticalLayout {
                     alignment: center;
                     SmallBtn {
+                        text: "Edit";
+                        clicked => {
+                            root.confirm = false;
+                            Prefs.edit-source(root.src.id);
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    alignment: center;
+                    SmallBtn {
                         text: "Refresh";
                         icon: Icons.refresh;
                         clicked => {
@@ -127,6 +146,12 @@ component SourceCard inherits Rectangle {
         if root.src.busy || root.src.status != "": Text {
             text: root.src.busy ? "Working…" : root.src.status;
             color: root.src.busy ? Theme.ink3 : root.src.ok ? #30d158 : #ff6961;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        if root.src.warn != "": Text {
+            text: root.src.warn;
+            color: #ffd60a;
             font-size: 13px;
             wrap: word-wrap;
         }
@@ -208,30 +233,25 @@ component Chips inherits Rectangle {
 }
 
 export component SettingsPage inherits Rectangle {
+    out property <bool> scrolled: flick.content-y < -8px;
     private property <bool> adding <=> Prefs.adding;
-    private property <int> kind;
-    private property <string> name;
-    private property <string> server;
-    private property <string> user;
-    private property <string> pass;
-    private property <string> url;
-    private property <string> epg;
     changed adding => {
-        if (!self.adding) {
-            self.name = "";
-            self.server = "";
-            self.user = "";
-            self.pass = "";
-            self.url = "";
-            self.epg = "";
+        if (self.adding) {
+            // The form sits in the first card: bring it into view.
+            flick.content-y = 0;
+        } else {
+            Prefs.editing = "";
+            Prefs.form-kind = 0;
+            Prefs.form-name = "";
+            Prefs.form-server = "";
+            Prefs.form-user = "";
+            Prefs.form-pass = "";
+            Prefs.form-url = "";
+            Prefs.form-epg = "";
+            Prefs.form-error = "";
         }
     }
-    // Rust bumps the source count after a successful add; close the form then.
-    changed source-count => {
-        self.adding = false;
-    }
-    private property <int> source-count: Prefs.sources.length;
-    Flickable {
+    flick := Flickable {
         x: 0;
         y: 0;
         content-height: col.preferred-height;
@@ -261,7 +281,7 @@ export component SettingsPage inherits Rectangle {
 
             Card {
                 title: "Sources";
-                text: "Add an Xtream Codes account or an M3U playlist. Xtream passwords are kept in your operating system's keystore.";
+                text: "Add an Xtream Codes account or an M3U playlist. Xtream passwords are kept in your system's keyring when one is available.";
                 if Prefs.sources.length == 0 && !root.adding: Text {
                     text: "No sources yet.";
                     color: Theme.ink3;
@@ -283,46 +303,74 @@ export component SettingsPage inherits Rectangle {
                 }
                 if root.adding: VerticalLayout {
                     spacing: 14px;
+                    Text {
+                        text: Prefs.editing != "" ? "Edit source" : "New source";
+                        color: Theme.ink;
+                        font-size: 17px;
+                        font-weight: 600;
+                    }
+
                     Segmented {
                         options: ["Xtream Codes", "M3U URL"];
-                        selected: root.kind;
+                        selected: Prefs.form-kind;
                         picked(i) => {
-                            root.kind = i;
+                            Prefs.form-kind = i;
+                            Prefs.form-error = "";
                         }
                     }
 
                     Field {
                         label: "Display name";
                         placeholder: "My provider";
-                        text <=> root.name;
+                        autofocus: true;
+                        text <=> Prefs.form-name;
+                        edited => {
+                            Prefs.form-error = "";
+                        }
                     }
 
-                    if root.kind == 0: Field {
+                    if Prefs.form-kind == 0: Field {
                         label: "Server URL";
                         placeholder: "http://provider.example:8080";
-                        text <=> root.server;
+                        text <=> Prefs.form-server;
+                        edited => {
+                            Prefs.form-error = "";
+                        }
                     }
-                    if root.kind == 0: HorizontalLayout {
+                    if Prefs.form-kind == 0: HorizontalLayout {
                         spacing: 12px;
                         Field {
                             label: "Username";
-                            text <=> root.user;
+                            text <=> Prefs.form-user;
+                            edited => {
+                                Prefs.form-error = "";
+                            }
                         }
 
                         Field {
                             label: "Password";
+                            placeholder: Prefs.editing != "" ? "Leave empty to keep it" : "";
                             password: true;
-                            text <=> root.pass;
+                            text <=> Prefs.form-pass;
+                            edited => {
+                                Prefs.form-error = "";
+                            }
                         }
                     }
-                    if root.kind == 1: Field {
+                    if Prefs.form-kind == 1: Field {
                         label: "Playlist URL";
                         placeholder: "https://example.com/playlist.m3u";
-                        text <=> root.url;
+                        text <=> Prefs.form-url;
+                        edited => {
+                            Prefs.form-error = "";
+                        }
                     }
                     Field {
                         label: "EPG XMLTV URL (optional)";
-                        text <=> root.epg;
+                        text <=> Prefs.form-epg;
+                        edited => {
+                            Prefs.form-error = "";
+                        }
                     }
 
                     if Prefs.form-error != "": Text {
@@ -335,11 +383,11 @@ export component SettingsPage inherits Rectangle {
                         spacing: 10px;
                         alignment: start;
                         Btn {
-                            text: Prefs.saving ? "Saving…" : "Save source";
+                            text: Prefs.saving ? (Prefs.form-kind == 0 ? "Signing in…" : "Saving…") : Prefs.editing != "" ? "Save changes" : "Save source";
                             height: 40px;
                             clicked => {
                                 if (!Prefs.saving) {
-                                    Prefs.add-source(root.kind == 0 ? "xtream" : "m3u", root.name, root.server, root.user, root.pass, root.url, root.epg);
+                                    Prefs.save-source();
                                 }
                             }
                         }

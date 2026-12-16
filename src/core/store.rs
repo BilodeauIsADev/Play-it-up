@@ -1,7 +1,7 @@
 //! Persistent app state (`state.json`), Xtream passwords in the OS keyring,
 //! and per-source catalog caches (one JSON file each; lists are huge).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::model::{Catalog, Channel, Hwdec, Settings, Source, SourceInput, SourceSpec, StreamKind};
+use super::model::{Catalog, Channel, Hwdec, Progress, Settings, Source, SourceInput, SourceSpec, StreamKind};
 use super::url::{normalize_server_url, normalize_url};
 
 const KEYRING_SERVICE: &str = "play-it-up";
 const RECENT_CAP: usize = 200;
+const PROGRESS_CAP: usize = 1000;
+const KINDS: [StreamKind; 3] = [StreamKind::Live, StreamKind::Movie, StreamKind::Series];
 
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -28,6 +30,8 @@ struct State {
     favorites: Vec<String>,
     settings: Settings,
     recent: Vec<Channel>,
+    /// Watch position per movie/episode id.
+    progress: HashMap<String, Progress>,
 }
 
 struct Inner {
@@ -81,6 +85,23 @@ fn base36(mut n: u64) -> String {
     String::from_utf8(out).unwrap()
 }
 
+fn normalize(spec: SourceSpec) -> SourceSpec {
+    match spec {
+        SourceSpec::Xtream { server_url, username, password, epg_url } => SourceSpec::Xtream {
+            server_url: normalize_server_url(&server_url),
+            username,
+            password,
+            epg_url: epg_url.and_then(|u| normalize_url(&u)),
+        },
+        SourceSpec::M3uUrl { url, epg_url, user_agent } => SourceSpec::M3uUrl {
+            url: normalize_url(&url).unwrap_or(url),
+            epg_url: epg_url.and_then(|u| normalize_url(&u)),
+            user_agent,
+        },
+        SourceSpec::M3uFile { file_path, epg_url } => SourceSpec::M3uFile { file_path, epg_url: epg_url.and_then(|u| normalize_url(&u)) },
+    }
+}
+
 impl Store {
     pub fn open() -> Store {
         let data = dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("play-it-up");
@@ -132,11 +153,40 @@ impl Store {
                     in_keyring.insert(id);
                 }
             }
-            if imported {
+            // Before 0.4.1, Xtream stream URLs (with the password) were saved with each recent.
+            let xtream: HashSet<String> = state.sources.iter().filter(|s| s.is_xtream()).map(|s| s.id.clone()).collect();
+            let mut scrubbed = false;
+            for ch in state.recent.iter_mut().filter(|c| !c.url.is_empty() && xtream.contains(&c.source_id)) {
+                ch.url.clear();
+                scrubbed = true;
+            }
+            if imported || scrubbed {
                 store.save(&g);
             }
+            drop(g);
+            store.migrate_caches(&xtream);
         }
         store
+    }
+
+    /// Old catalog caches held Xtream stream URLs with the password: rewrite them without.
+    fn migrate_caches(&self, xtream: &HashSet<String>) {
+        for id in self.sources().iter().map(|s| s.id.clone()) {
+            for kind in KINDS {
+                let old = self.cache_dir.join(format!("{id}_{}.json", kind.as_str()));
+                let Ok(bytes) = std::fs::read(&old) else { continue };
+                if let Ok(mut f) = serde_json::from_slice::<CacheFile>(&bytes) {
+                    drop(bytes);
+                    if xtream.contains(&id) {
+                        f.catalog.channels.iter_mut().for_each(|c| c.url.clear());
+                    }
+                    if let Ok(b) = serde_json::to_vec(&f) {
+                        let _ = write_atomic(&self.cache_path(&id, kind), &b);
+                    }
+                }
+                let _ = std::fs::remove_file(&old);
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -157,6 +207,7 @@ impl Store {
             "favorites": inner.state.favorites,
             "settings": inner.state.settings,
             "recent": inner.state.recent,
+            "progress": inner.state.progress,
         });
         let bytes = serde_json::to_vec_pretty(&out).unwrap_or_default();
         if let Err(e) = write_atomic(&self.data_dir.join("state.json"), &bytes) {
@@ -214,21 +265,13 @@ impl Store {
         self.lock().state.sources.iter().find(|s| s.id == id).cloned()
     }
 
+    /// The spec as it will be saved (URLs normalized), e.g. to check a login first.
+    pub fn normalized(spec: SourceSpec) -> SourceSpec {
+        normalize(spec)
+    }
+
     pub fn add_source(&self, input: SourceInput) -> Result<Source, String> {
-        let spec = match input.spec {
-            SourceSpec::Xtream { server_url, username, password, epg_url } => SourceSpec::Xtream {
-                server_url: normalize_server_url(&server_url),
-                username,
-                password,
-                epg_url: epg_url.and_then(|u| normalize_url(&u)),
-            },
-            SourceSpec::M3uUrl { url, epg_url, user_agent } => SourceSpec::M3uUrl {
-                url: normalize_url(&url).unwrap_or(url),
-                epg_url: epg_url.and_then(|u| normalize_url(&u)),
-                user_agent,
-            },
-            spec => spec,
-        };
+        let spec = normalize(input.spec);
         let now = now_ms();
         let rand = RandomState::new().hash_one(now) % 36u64.pow(6);
         let src = Source { id: format!("src_{}_{}", base36(now as u64), base36(rand)), name: input.name, created_at: now, spec };
@@ -239,6 +282,37 @@ impl Store {
         g.state.sources.push(src.clone());
         self.save(&g);
         Ok(src)
+    }
+
+    /// Replace a source's name and settings; an empty Xtream password keeps the saved one.
+    pub fn update_source(&self, id: &str, input: SourceInput) -> Result<Source, String> {
+        let mut g = self.lock();
+        let at = g.state.sources.iter().position(|s| s.id == id).ok_or("Source not found")?;
+        let mut spec = normalize(input.spec);
+        if let (SourceSpec::Xtream { password: new, .. }, SourceSpec::Xtream { password: old, .. }) = (&mut spec, &g.state.sources[at].spec)
+            && new.is_empty()
+        {
+            new.clone_from(old);
+        }
+        let changed = g.state.sources[at].spec != spec;
+        let src = Source { name: input.name, spec, ..g.state.sources[at].clone() };
+        if let SourceSpec::Xtream { password, .. } = &src.spec {
+            self.store_password(&mut g, id, password);
+        }
+        g.state.sources[at] = src.clone();
+        self.save(&g);
+        drop(g);
+        if changed {
+            self.clear_source_caches(id);
+        }
+        Ok(src)
+    }
+
+    /// True when this source's password sits in state.json because no OS keyring was available.
+    pub fn password_in_file(&self, id: &str) -> bool {
+        let g = self.lock();
+        g.state.sources.iter().any(|s| s.id == id && matches!(&s.spec, SourceSpec::Xtream { password, .. } if !password.is_empty()))
+            && !g.in_keyring.contains(id)
     }
 
     pub fn set_source_password(&self, id: &str, password: &str) -> Result<(), String> {
@@ -312,10 +386,30 @@ impl Store {
         self.save(&g);
     }
 
+    // ---------- Watch progress ----------
+
+    pub fn progress(&self) -> HashMap<String, Progress> {
+        self.lock().state.progress.clone()
+    }
+
+    pub fn set_progress(&self, id: &str, p: Progress) {
+        let mut g = self.lock();
+        let map = &mut g.state.progress;
+        map.insert(id.to_string(), p);
+        if map.len() > PROGRESS_CAP {
+            let mut by_age: Vec<(i64, String)> = map.iter().map(|(k, v)| (v.at, k.clone())).collect();
+            by_age.sort_unstable();
+            for (_, k) in by_age.into_iter().take(map.len() - PROGRESS_CAP) {
+                map.remove(&k);
+            }
+        }
+        self.save(&g);
+    }
+
     // ---------- Catalog caches ----------
 
     fn cache_path(&self, source_id: &str, kind: StreamKind) -> PathBuf {
-        self.cache_dir.join(format!("{source_id}_{}.json", kind.as_str()))
+        self.cache_dir.join(format!("{source_id}_{}.v2.json", kind.as_str()))
     }
 
     pub fn read_catalog_cache(&self, source_id: &str, kind: StreamKind) -> Option<(i64, Catalog)> {
@@ -343,7 +437,7 @@ impl Store {
     }
 
     pub fn clear_source_caches(&self, source_id: &str) {
-        for kind in [StreamKind::Live, StreamKind::Movie, StreamKind::Series] {
+        for kind in KINDS {
             self.clear_catalog_cache(source_id, kind);
         }
     }
@@ -390,7 +484,7 @@ fn import_legacy(bytes: &[u8], dir: &Path) -> State {
         .filter_map(|c| serde_json::from_value::<Channel>(c).ok())
         .take(RECENT_CAP)
         .collect();
-    State { sources, favorites, settings, recent }
+    State { sources, favorites, settings, recent, progress: HashMap::new() }
 }
 
 #[cfg(test)]
@@ -430,9 +524,47 @@ mod tests {
         assert_eq!(again.settings().default_volume, 33);
         assert_eq!(again.read_catalog_cache(&src.id, StreamKind::Live).unwrap().1.categories.len(), 1);
 
+        let p = Progress { pos: 60.0, dur: 100.0, at: 1 };
+        again.set_progress("m", p);
+        let edited = again
+            .update_source(&src.id, SourceInput {
+                name: "Y".into(),
+                spec: SourceSpec::Xtream { server_url: "host:81".into(), username: "u".into(), password: String::new(), epg_url: None },
+            })
+            .unwrap();
+        assert_eq!(edited.name, "Y");
+        assert!(matches!(&edited.spec, SourceSpec::Xtream { password, server_url, .. } if password == "pw" && server_url == "http://host:81"));
+        assert!(again.read_catalog_cache(&src.id, StreamKind::Live).is_none(), "a changed server drops its caches");
+        assert!(again.password_in_file(&src.id));
+        let third = Store::open_at(dir.join("data"), dir.join("cache"), false);
+        assert_eq!(third.progress()["m"], p);
+
         again.remove_source(&src.id);
         assert!(again.sources().is_empty());
         assert!(again.read_catalog_cache(&src.id, StreamKind::Live).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn scrubs_saved_stream_urls() {
+        let dir = temp_dir("scrub");
+        let data = dir.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let ch = r#"{"id":"src_a:1","sourceId":"src_a","providerId":"1","kind":"live","name":"C","url":"http://h/live/u/secret/1.m3u8"}"#;
+        std::fs::write(
+            data.join("state.json"),
+            format!(r#"{{"sources":[{{"id":"src_a","name":"A","createdAt":1,"kind":"xtream","serverUrl":"http://h","username":"u","password":"secret"}}],"recent":[{ch}]}}"#),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        std::fs::write(dir.join("cache/src_a_live.json"), format!(r#"{{"ts":5,"catalog":{{"channels":[{ch}],"categories":[]}}}}"#)).unwrap();
+        let store = Store::open_at(&data, dir.join("cache"), false);
+        assert_eq!(store.recent()[0].url, "");
+        let (ts, cat) = store.read_catalog_cache("src_a", StreamKind::Live).unwrap();
+        assert_eq!((ts, cat.channels[0].url.as_str()), (5, ""));
+        assert!(!dir.join("cache/src_a_live.json").exists());
+        let on_disk = std::fs::read_to_string(dir.join("cache/src_a_live.v2.json")).unwrap() + &std::fs::read_to_string(data.join("state.json")).unwrap();
+        assert!(!on_disk.contains("/live/u/secret"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

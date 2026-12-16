@@ -29,6 +29,9 @@ struct Inner {
     texture: Option<(NonZeroU32, (u32, u32))>,
     /// A URL asked for before the renderer existed (mpv needs it first).
     pending: Option<String>,
+    /// The file asked for last has loaded; until then, events and frames are the old one's.
+    loaded: bool,
+    /// It has played its first moment (a position after loading).
     started: bool,
     second: i64,
     /// mpv plays in its own window; no renderer.
@@ -102,9 +105,12 @@ impl Player {
         self.inner.borrow().mpv.clone()
     }
 
-    pub fn play(&self, item: Item, url: &str, live: bool) {
+    /// Play `url`, from `start` seconds if given.
+    pub fn play(&self, item: Item, url: &str, live: bool, start: Option<f64>) {
         let Some(w) = self.ui() else { return };
         let p = w.global::<PlayerUi>();
+        // No last frame of the previous stream while this one loads.
+        p.set_video(Default::default());
         p.set_item(item);
         p.set_live(live);
         p.set_active(true);
@@ -125,10 +131,14 @@ impl Player {
         };
         p.set_error("".into());
         p.set_buffering(true);
+        i.loaded = false;
         i.started = false;
+        i.texture = None;
         i.second = -1;
         // Names mpv's window and on-screen title; IPTV URLs end in bare stream ids.
         mpv.set("force-media-title", &p.get_item().title);
+        // `start` applies to each file loaded after it is set, so always set it.
+        mpv.set("start", &start.map_or("none".to_string(), |t| format!("{t:.0}")));
         if i.renderer.is_some() || i.own_window {
             mpv.load(url);
         } else if let Some(e) = i.error.clone() {
@@ -150,6 +160,11 @@ impl Player {
             w.global::<PlayerUi>().set_active(false);
             self.set_fullscreen(false);
         }
+    }
+
+    /// The current file is playing (not loading, not a previous file's leftovers).
+    pub fn started(&self) -> bool {
+        self.inner.borrow().started
     }
 
     pub fn toggle(&self) {
@@ -229,15 +244,23 @@ impl Player {
         let p = w.global::<PlayerUi>();
         match e {
             Event::Loading => p.set_buffering(true),
-            Event::Loaded => self.refresh_tracks(),
+            Event::Loaded => {
+                self.inner.borrow_mut().loaded = true;
+                self.refresh_tracks();
+            }
             Event::TracksChanged => self.refresh_tracks(),
             Event::Pause(v) => p.set_paused(v),
             Event::Buffering(v) => p.set_buffering(v),
             Event::Position(t) => {
                 let mut i = self.inner.borrow_mut();
+                // Positions still in flight from the stream we switched away from.
+                if !i.loaded {
+                    return false;
+                }
                 if !i.started {
                     i.started = true;
                     p.set_buffering(false);
+                    w.window().request_redraw();
                 }
                 // The UI only shows whole seconds; skip the other ~29 updates a second.
                 if t.floor() as i64 != i.second {
@@ -247,6 +270,9 @@ impl Player {
                 }
             }
             Event::Duration(d) => {
+                if !self.inner.borrow().loaded {
+                    return false;
+                }
                 p.set_duration(d as f32);
                 p.set_dur_text(crate::app::clock(d).into());
             }
@@ -321,7 +347,9 @@ fn render(weak: &slint::Weak<AppWindow>, inner: &Rc<RefCell<Inner>>, api: &Graph
         (size.width, size.height)
     };
     let Some(r) = i.renderer.as_mut() else { return };
+    // Keep taking frames (mpv waits on us), but show them only once the new file plays.
     if let Some(t) = r.render(vw, vh)
+        && i.started
         && i.texture != Some(t)
     {
         i.texture = Some(t);

@@ -1,5 +1,5 @@
 import { Theme, Icons } from "theme.slint";
-import { App, Item, NowInfo, Page, Program } from "state.slint";
+import { App, Item, Listing, NowInfo, Page, Program } from "state.slint";
 import { Backdrop, Btn, RoundBtn, Bar, LiveChip, Plate, Notice, Meta, Hit, WideCard } from "kit.slint";
 import { ListView } from "std-widgets.slint";
 
@@ -36,6 +36,61 @@ component CatRow inherits Hit {
             font-size: 12px;
             vertical-alignment: center;
             horizontal-stretch: 0;
+        }
+    }
+}
+
+// Categories down the side, with a box to narrow a long list.
+export component CatList inherits VerticalLayout {
+    in property <Listing> data;
+    in property <Page> page;
+    callback picked();
+    spacing: 6px;
+    Rectangle {
+        height: 40px;
+        border-radius: 20px;
+        background: Theme.faint;
+        border-width: 1px;
+        border-color: q.has-focus ? #ffffff59 : transparent;
+        Image {
+            x: 14px;
+            source: Icons.search;
+            colorize: Theme.ink4;
+            width: 14px;
+            height: 14px;
+        }
+
+        q := TextInput {
+            x: 36px;
+            width: parent.width - 48px;
+            height: parent.height;
+            vertical-alignment: center;
+            color: Theme.ink;
+            font-size: 13px;
+            single-line: true;
+            accessible-label: "Filter categories";
+            edited => {
+                App.filter-cats(root.page, self.text);
+            }
+        }
+
+        if q.text == "": Text {
+            x: 36px;
+            text: "Filter categories";
+            color: Theme.ink4;
+            font-size: 13px;
+        }
+    }
+
+    ListView {
+        for c[i] in root.data.cats: CatRow {
+            text: c.name;
+            count: c.count;
+            on: i == root.data.cat;
+            clicked => {
+                root.picked();
+                App.pick-cat(root.page, i);
+            }
         }
     }
 }
@@ -144,11 +199,11 @@ export component GuideRow inherits Hit {
 }
 
 export component LivePage inherits Rectangle {
-    private property <Item> hot: App.live.items.length > 0 ? App.live.items[min(self.hot-index, App.live.items.length - 1)] : { };
-    private property <int> hot-index: 0;
+    private property <Item> hot: App.live.items.length > 0 ? App.live.items[max(0, min(App.live-hot, App.live.items.length - 1))] : { };
     private property <NowInfo> now: App.now-on(self.hot.id, App.epg-epoch, App.clock);
     private property <length> hero-h: max(300px, min(440px, self.height * 0.42));
-    private property <length> chan-w: 240px;
+    // Room for long channel names when the window allows.
+    private property <length> chan-w: self.width >= 1300px ? 300px : 240px;
     // Live grid geometry: the guide column is the window minus the 40px paddings, categories and gap.
     private property <length> grid-w: self.width - 80px - 220px - 32px - 14px;
     private property <int> grid-cols: max(1, floor((self.grid-w + 20px) / (250px + 20px)));
@@ -240,29 +295,12 @@ export component LivePage inherits Rectangle {
             padding-left: 40px;
             padding-right: 40px;
             spacing: 32px;
-            VerticalLayout {
+            CatList {
                 width: 220px;
-                spacing: 6px;
-                Text {
-                    text: "CATEGORIES";
-                    color: Theme.ink4;
-                    font-size: 12px;
-                    font-weight: 600;
-                    letter-spacing: 1.7px;
-                    height: 40px;
-                    vertical-alignment: center;
-                }
-
-                ListView {
-                    for c[i] in App.live.cats: CatRow {
-                        text: c.name;
-                        count: c.count;
-                        on: i == App.live.cat;
-                        clicked => {
-                            root.hot-index = 0;
-                            App.pick-cat(Page.live, i);
-                        }
-                    }
+                data: App.live;
+                page: Page.live;
+                picked => {
+                    App.live-hot = 0;
                 }
             }
 
@@ -278,13 +316,13 @@ export component LivePage inherits Rectangle {
                             y: 0;
                             width: root.card-w;
                             item: App.live.items[r * root.grid-cols + c];
-                            selected: r * root.grid-cols + c == root.hot-index;
+                            selected: r * root.grid-cols + c == App.live-hot;
                             clicked => {
                                 App.activate(self.item);
                             }
                             changed hover => {
                                 if (self.hover) {
-                                    root.hot-index = r * root.grid-cols + c;
+                                    App.live-hot = r * root.grid-cols + c;
                                 }
                             }
                         }
@@ -309,43 +347,44 @@ export component LivePage inherits Rectangle {
                         font-size: 12px;
                         font-weight: 600;
                     }
-                    ListView {
-                        y: 40px;
-                        height: parent.height - 40px;
-                        for it[i] in App.live.items: GuideRow {
-                            item: it;
-                            chan-w: root.chan-w;
-                            sel: i == root.hot-index;
-                            clicked => {
-                                App.activate(it);
-                            }
-                            changed hover => {
-                                if (self.hover) {
-                                    root.hot-index = i;
-                                }
-                            }
-                        }
-                    }
-
+                    // The now-line runs behind the programmes so it never covers their titles.
                     if App.guide-now >= 0 && App.guide-now <= 1: Rectangle {
                         x: root.chan-w + (parent.width - root.chan-w - 14px) * App.guide-now - 1px;
                         y: 32px;
                         width: 2px;
                         height: parent.height - 32px;
                         background: Theme.red;
-                        Rectangle {
-                            y: -18px;
-                            x: -self.width / 2 + 1px;
-                            width: nt.preferred-width + 12px;
-                            height: 18px;
-                            border-radius: 5px;
-                            background: Theme.red;
-                            nt := Text {
-                                text: App.guide-now-text;
-                                color: #fff;
-                                font-size: 11px;
-                                font-weight: 700;
+                    }
+                    ListView {
+                        y: 40px;
+                        height: parent.height - 40px;
+                        for it[i] in App.live.items: GuideRow {
+                            item: it;
+                            chan-w: root.chan-w;
+                            sel: i == App.live-hot;
+                            clicked => {
+                                App.activate(it);
                             }
+                            changed hover => {
+                                if (self.hover) {
+                                    App.live-hot = i;
+                                }
+                            }
+                        }
+                    }
+
+                    if App.guide-now >= 0 && App.guide-now <= 1: Rectangle {
+                        x: root.chan-w + (parent.width - root.chan-w - 14px) * App.guide-now - self.width / 2;
+                        y: 14px;
+                        width: nt.preferred-width + 12px;
+                        height: 18px;
+                        border-radius: 5px;
+                        background: Theme.red;
+                        nt := Text {
+                            text: App.guide-now-text;
+                            color: #fff;
+                            font-size: 11px;
+                            font-weight: 700;
                         }
                     }
                 }

@@ -182,11 +182,11 @@ pub fn group_matches(group: Option<&str>, countries: &[String], languages: &[Str
     country_hit || language_hit
 }
 
-/// Filtered catalog and whether a filter is active. Categories keep only those
+/// The filtered catalog, or None when no filter is set. Categories keep only those
 /// with visible channels, recounted.
-pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: &[String]) -> (Catalog, bool) {
+pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: &[String]) -> Option<Catalog> {
     if countries.is_empty() && languages.is_empty() {
-        return (catalog.clone(), false);
+        return None;
     }
     let mut by_group: HashMap<Option<&str>, bool> = HashMap::new();
     let channels: Vec<Channel> = catalog
@@ -223,7 +223,7 @@ pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: 
         .filter(|(_, n)| *n > 0)
         .map(|(c, count)| Category { count, ..c.clone() })
         .collect();
-    (Catalog { channels, categories }, true)
+    Some(Catalog { channels, categories })
 }
 
 #[cfg(test)]
@@ -275,10 +275,9 @@ mod tests {
             channels: vec![ch("a", "1", "US | News"), ch("b", "1", "US | News"), ch("c", "2", "DE | News")],
             categories: vec![cat("1", "US | News"), cat("2", "DE | News")],
         };
-        let (out, active) = apply_content_filter(&catalog, &s(&["US"]), &[]);
-        assert!(active);
+        let out = apply_content_filter(&catalog, &s(&["US"]), &[]).unwrap();
         assert_eq!(out.channels.len(), 2);
         assert_eq!(out.categories, [Category { id: "1".into(), name: "US | News".into(), count: 2 }]);
-        assert!(!apply_content_filter(&catalog, &[], &[]).1);
+        assert!(apply_content_filter(&catalog, &[], &[]).is_none());
     }
 }

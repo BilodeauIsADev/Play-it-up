@@ -36,7 +36,9 @@ struct Pending {
 
 pub fn parse_m3u(text: &str, source_id: &str) -> Catalog {
     let mut channels = Vec::new();
-    let mut group_counts: HashMap<String, usize> = HashMap::new();
+    // Groups in the order the playlist lists them.
+    let mut groups: Vec<Category> = Vec::new();
+    let mut group_at: HashMap<String, usize> = HashMap::new();
     let mut pending: Option<Pending> = None;
     let mut counter = 0usize;
 
@@ -76,12 +78,19 @@ pub fn parse_m3u(text: &str, source_id: &str) -> Catalog {
             continue;
         }
         let Some(p) = pending.take() else { continue };
+        if is_separator(&p.name) {
+            continue;
+        }
         let idx = counter;
         counter += 1;
         // The counter keeps ids unique when two entries share a tvg-id.
         let id = format!("{source_id}:{}:{idx}", p.epg_channel_id.as_deref().unwrap_or("row"));
         if let Some(g) = p.group.as_ref().filter(|g| !g.is_empty()) {
-            *group_counts.entry(g.clone()).or_default() += 1;
+            let at = *group_at.entry(g.clone()).or_insert_with(|| {
+                groups.push(Category { id: g.clone(), name: g.clone(), count: 0 });
+                groups.len() - 1
+            });
+            groups[at].count += 1;
         }
         channels.push(Channel {
             id,
@@ -103,17 +112,14 @@ pub fn parse_m3u(text: &str, source_id: &str) -> Catalog {
         });
     }
 
-    let mut categories: Vec<Category> = group_counts
-        .into_iter()
-        .map(|(name, count)| Category { id: name.clone(), name, count })
-        .collect();
-    sort_categories(&mut categories);
-    Catalog { channels, categories }
+    Catalog { channels, categories: groups }
 }
 
-/// Approximates JS `localeCompare`: case-insensitive first, raw as tie-break.
-pub(crate) fn sort_categories(cats: &mut [Category]) {
-    cats.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then_with(|| a.name.cmp(&b.name)));
+/// Providers pad lists with fake entries like "##### ENGLISH #####" as headings.
+pub fn is_separator(name: &str) -> bool {
+    let t = name.trim();
+    let Some(c) = t.chars().next().filter(|c| !c.is_alphanumeric() && !c.is_whitespace()) else { return false };
+    t.chars().take_while(|x| *x == c).count() >= 3
 }
 
 #[cfg(test)]
@@ -149,6 +155,18 @@ http://example.com/orphan\n";
         assert_eq!(c.channels[2].id, "s1:row:2");
         assert_eq!(c.channels[2].provider_id, "2");
         let names: Vec<_> = c.categories.iter().map(|c| (c.name.as_str(), c.count)).collect();
-        assert_eq!(names, [("News", 1), ("news", 1), ("UK | General", 1)]);
+        assert_eq!(names, [("News", 1), ("UK | General", 1), ("news", 1)]);
+    }
+
+    #[test]
+    fn spots_separators() {
+        assert!(is_separator("##### ENGLISH #####"));
+        assert!(is_separator(" ===== Sports"));
+        assert!(is_separator("★★★ UK ★★★"));
+        assert!(!is_separator("#1 Hits"));
+        assert!(!is_separator("CNN"));
+        assert!(!is_separator(""));
+        let c = parse_m3u("#EXTM3U\n#EXTINF:-1,----- NEWS -----\nhttp://x/sep\n#EXTINF:-1,BBC\nhttp://x/bbc\n", "s");
+        assert_eq!(c.channels.len(), 1);
     }
 }

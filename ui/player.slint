@@ -85,10 +85,12 @@ export component PlayerPage inherits Rectangle {
     private property <int> menu;
     private property <bool> strip-open;
     private property <NowInfo> now: App.now-on(Player.item.id, App.epg-epoch, App.clock);
-    private property <bool> chrome: self.idle < 3 || Player.paused || Player.buffering || Player.error != "" || self.menu != 0 || self.strip-open;
+    private property <bool> chrome: self.idle < 3 || top-ta.has-hover || bottom-ta.has-hover || Player.paused || Player.buffering || Player.error != "" || self.menu != 0 || self.strip-open;
     // Room for the caption buttons when the app draws its own title bar.
     private property <bool> caption: Win.custom && !Player.fullscreen;
     private property <length> top: self.caption ? 40px : 24px;
+    // The transport in the middle; wider with previous/next episode.
+    private property <length> center-w: Player.episodes ? 440px : 300px;
     background: #000;
     function poke() {
         root.idle = 0;
@@ -212,6 +214,22 @@ export component PlayerPage inherits Rectangle {
             background: @linear-gradient(180deg, #000000b3 0%, #00000000 22%, #00000000 45%, #000000e0 100%);
         }
 
+        // The buttons hide hover from the video area, so keep the controls up while the pointer rests on them.
+        top-ta := TouchArea {
+            height: root.top + 56px;
+            clicked => {
+                root.menu = 0;
+            }
+        }
+
+        bottom-ta := TouchArea {
+            y: bottom.y - 16px;
+            height: root.height - self.y;
+            clicked => {
+                root.menu = 0;
+            }
+        }
+
         // Top: back, what's playing, tracks.
         HorizontalLayout {
             x: 32px;
@@ -299,11 +317,11 @@ export component PlayerPage inherits Rectangle {
             height: self.preferred-height;
             y: root.height - self.height - 32px;
             spacing: 0;
-            if root.strip-open && Player.live: VerticalLayout {
+            if root.strip-open && Player.strip.length > 0: VerticalLayout {
                 spacing: 12px;
                 padding-bottom: 28px;
                 Text {
-                    text: "ON OTHER CHANNELS";
+                    text: Player.live ? "ON OTHER CHANNELS" : "EPISODES";
                     color: Theme.ink2;
                     font-size: 13px;
                     font-weight: 600;
@@ -385,11 +403,12 @@ export component PlayerPage inherits Rectangle {
                 padding-top: 18px;
                 height: 82px;
                 HorizontalLayout {
-                    width: (bottom.width - 300px) / 2;
+                    width: (bottom.width - root.center-w) / 2;
                     spacing: 10px;
                     alignment: start;
                     RoundBtn {
                         glass: false;
+                        tip-above: true;
                         icon: Player.muted || Player.volume == 0 ? Icons.mute : Icons.vol;
                         label: Player.muted ? "Unmute" : "Mute";
                         clicked => {
@@ -412,13 +431,30 @@ export component PlayerPage inherits Rectangle {
                 }
 
                 HorizontalLayout {
-                    width: 300px;
+                    width: root.center-w;
                     spacing: 28px;
                     alignment: center;
+                    if Player.episodes: VerticalLayout {
+                        alignment: center;
+                        RoundBtn {
+                            glass: false;
+                            tip-above: true;
+                            icon: Icons.prev;
+                            icon-size: 22px;
+                            opacity: Player.has-prev ? 1 : 0.35;
+                            label: "Previous episode";
+                            clicked => {
+                                if (Player.has-prev) {
+                                    Player.step(-1);
+                                }
+                            }
+                        }
+                    }
                     VerticalLayout {
                         alignment: center;
                         RoundBtn {
                             glass: false;
+                            tip-above: true;
                             icon: Player.live ? Icons.prev : Icons.rewind;
                             icon-size: 24px;
                             label: Player.live ? "Previous channel" : "Back 10 seconds";
@@ -435,6 +471,7 @@ export component PlayerPage inherits Rectangle {
                     RoundBtn {
                         size: 64px;
                         icon-size: 24px;
+                        tip-above: true;
                         fill: Theme.ink;
                         ink: #000;
                         icon: Player.paused ? Icons.play : Icons.pause;
@@ -448,6 +485,7 @@ export component PlayerPage inherits Rectangle {
                         alignment: center;
                         RoundBtn {
                             glass: false;
+                            tip-above: true;
                             icon: Player.live ? Icons.next : Icons.forward;
                             icon-size: 24px;
                             label: Player.live ? "Next channel" : "Forward 10 seconds";
@@ -460,30 +498,49 @@ export component PlayerPage inherits Rectangle {
                             }
                         }
                     }
+                    if Player.episodes: VerticalLayout {
+                        alignment: center;
+                        RoundBtn {
+                            glass: false;
+                            tip-above: true;
+                            icon: Icons.next;
+                            icon-size: 22px;
+                            opacity: Player.has-next ? 1 : 0.35;
+                            label: "Next episode";
+                            clicked => {
+                                if (Player.has-next) {
+                                    Player.step(1);
+                                }
+                            }
+                        }
+                    }
                 }
 
                 HorizontalLayout {
-                    width: (bottom.width - 300px) / 2;
+                    width: (bottom.width - root.center-w) / 2;
                     spacing: 6px;
                     alignment: end;
                     RoundBtn {
                         glass: false;
+                        tip-above: true;
                         icon: Icons.stop;
                         label: "Stop";
                         clicked => {
                             Player.stop();
                         }
                     }
-                    if Player.live: RoundBtn {
+                    if Player.live || Player.episodes: RoundBtn {
                         glass: root.strip-open;
+                        tip-above: true;
                         icon: Icons.list;
-                        label: root.strip-open ? "Hide channels" : "Show channels";
+                        label: root.strip-open ? (Player.live ? "Hide channels" : "Hide episodes") : (Player.live ? "Show channels" : "Show episodes");
                         clicked => {
                             root.strip-open = !root.strip-open;
                         }
                     }
                     RoundBtn {
                         glass: false;
+                        tip-above: true;
                         icon: Player.fullscreen ? Icons.unfull : Icons.full;
                         label: Player.fullscreen ? "Exit full screen" : "Full screen";
                         clicked => {
@@ -508,6 +565,7 @@ export component PlayerPage inherits Rectangle {
 
 export component MiniPlayer inherits Rectangle {
     private property <bool> hover: video-ta.has-hover;
+    private property <NowInfo> now: App.now-on(Player.item.id, App.epg-epoch, App.clock);
     width: 380px;
     height: self.width * 9 / 16 + 68px;
     border-radius: 14px;
@@ -572,7 +630,7 @@ export component MiniPlayer inherits Rectangle {
             }
 
             Text {
-                text: Player.error != "" ? Player.error : Player.buffering ? "Buffering…" : Player.live ? "Live" : Player.pos-text + " / " + Player.dur-text;
+                text: Player.error != "" ? Player.error : Player.buffering ? "Buffering…" : Player.live ? (root.now.progress >= 0 ? "Live · " + root.now.title : "Live") : Player.pos-text + " / " + Player.dur-text;
                 color: Player.error != "" ? #ff6961 : Theme.ink3;
                 font-size: 12px;
                 overflow: elide;
@@ -583,6 +641,7 @@ export component MiniPlayer inherits Rectangle {
             alignment: center;
             RoundBtn {
                 glass: false;
+                tip-above: true;
                 icon: Player.error != "" ? Icons.refresh : Player.paused ? Icons.play : Icons.pause;
                 icon-size: 18px;
                 label: Player.error != "" ? "Try again" : Player.paused ? "Play" : "Pause";
@@ -600,6 +659,7 @@ export component MiniPlayer inherits Rectangle {
             alignment: center;
             RoundBtn {
                 glass: false;
+                tip-above: true;
                 icon: Icons.close;
                 icon-size: 18px;
                 label: "Stop";

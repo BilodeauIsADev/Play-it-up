@@ -1,13 +1,18 @@
-//! Xtream Codes `player_api.php` client. JSON→model mapping lives in pure
-//! functions over `serde_json::Value` because panels are loose with types.
+//! Xtream Codes `player_api.php` client. The big lists (tens of MB) parse into
+//! typed, lenient structs so a load doesn't build a whole JSON tree in memory;
+//! the small responses map from `serde_json::Value` because panels are loose with types.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::marker::PhantomData;
 
 use base64::Engine;
+use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
 
-use super::m3u::sort_categories;
-use super::model::{Catalog, Category, Channel, EpgEntry, Episode, Season, SeriesInfo, Source, SourceSpec, StreamKind};
+use super::m3u::is_separator;
+use super::model::{Catalog, Category, Channel, EpgEntry, Episode, MovieInfo, Season, SeriesInfo, Source, SourceSpec, StreamKind};
 use super::net::get_json;
 use super::url::{normalize_server_url, normalize_url};
 
@@ -39,6 +44,16 @@ fn api_url(c: &Creds, params: &[(&str, &str)]) -> String {
     format!("{}/player_api.php?{}", c.base, q.finish())
 }
 
+/// GET a panel API URL; login refusals get a message people can act on.
+fn api<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    get_json(url).map_err(|e| match e.as_str() {
+        "HTTP 401" | "HTTP 403" | "HTTP 513" => {
+            format!("The provider refused the login ({e}). Check the username and password, and that the account is active.")
+        }
+        _ => e,
+    })
+}
+
 fn stream_url(c: &Creds, segment: &str, id: &str, ext: &str) -> String {
     format!(
         "{}/{segment}/{}/{}/{id}.{ext}",
@@ -46,6 +61,20 @@ fn stream_url(c: &Creds, segment: &str, id: &str, ext: &str) -> String {
         urlencoding::encode(c.username),
         urlencoding::encode(c.password)
     )
+}
+
+/// The stream URL for a live channel, movie or episode, built when it plays so that
+/// nothing saved to disk holds the password. None for a show (it has episodes instead).
+pub fn play_url(src: &Source, ch: &Channel) -> Option<String> {
+    let c = creds(src).ok()?;
+    let ext = ch.container_extension.as_deref().filter(|e| !e.trim().is_empty()).unwrap_or("mp4");
+    let (segment, ext) = match ch.kind {
+        StreamKind::Live => ("live", "m3u8"),
+        StreamKind::Movie => ("movie", ext),
+        StreamKind::Series if ch.is_episode() => ("series", ext),
+        StreamKind::Series => return None,
+    };
+    Some(stream_url(&c, segment, &ch.provider_id, ext))
 }
 
 /// Strings or numbers as a string (ids come both ways).
@@ -61,14 +90,16 @@ fn non_empty(v: Option<&Value>) -> Option<String> {
     str_of(v).filter(|s| !s.trim().is_empty())
 }
 
+fn parse_int(s: &str) -> Option<i64> {
+    let s = s.trim();
+    s.parse().ok().or_else(|| s.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64))
+}
+
 /// Numbers or numeric strings as an integer.
 fn int_of(v: Option<&Value>) -> Option<i64> {
     match v? {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        Value::String(s) => {
-            let s = s.trim();
-            s.parse().ok().or_else(|| s.parse::<f64>().ok().filter(|f| f.is_finite()).map(|f| f as i64))
-        }
+        Value::String(s) => parse_int(s),
         _ => None,
     }
 }
@@ -84,19 +115,198 @@ pub fn parse_xtream_list(data: Value) -> Vec<Value> {
     }
 }
 
-fn base_channel(src: &Source, id: String, kind: StreamKind, s: &Value) -> Channel {
+/// Any JSON scalar as text; null, objects and arrays as None.
+#[derive(Default, Debug)]
+struct Lax(Option<String>);
+
+impl Lax {
+    fn text(&self) -> Option<String> {
+        self.0.clone().filter(|s| !s.trim().is_empty())
+    }
+
+    fn int(&self) -> Option<i64> {
+        self.0.as_deref().and_then(parse_int)
+    }
+}
+
+impl<'de> Deserialize<'de> for Lax {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Lax;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_str<E>(self, v: &str) -> Result<Lax, E> {
+                Ok(Lax(Some(v.to_string())))
+            }
+            fn visit_string<E>(self, v: String) -> Result<Lax, E> {
+                Ok(Lax(Some(v)))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Lax, E> {
+                Ok(Lax(Some(v.to_string())))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Lax, E> {
+                Ok(Lax(Some(v.to_string())))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<Lax, E> {
+                Ok(Lax(Some(v.to_string())))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Lax, E> {
+                Ok(Lax(None))
+            }
+            fn visit_unit<E>(self) -> Result<Lax, E> {
+                Ok(Lax(None))
+            }
+            fn visit_none<E>(self) -> Result<Lax, E> {
+                Ok(Lax(None))
+            }
+            fn visit_some<D: Deserializer<'de>>(self, d: D) -> Result<Lax, D::Error> {
+                d.deserialize_any(V)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Lax, A::Error> {
+                while a.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Lax(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<Lax, A::Error> {
+                while a.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Lax(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// One list item: an object becomes `T`; anything else is skipped.
+struct Elem<T>(Option<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Elem<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = Elem<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list item")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<Elem<T>, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(a)).map(|t| Elem(Some(t)))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Elem<T>, A::Error> {
+                while a.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Elem(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Elem<T>, E> {
+                Ok(Elem(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Elem<T>, E> {
+                Ok(Elem(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Elem<T>, E> {
+                Ok(Elem(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Elem<T>, E> {
+                Ok(Elem(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Elem<T>, E> {
+                Ok(Elem(None))
+            }
+            fn visit_unit<E>(self) -> Result<Elem<T>, E> {
+                Ok(Elem(None))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+
+/// An Xtream list: an array, or an object keyed by id (its values are the items).
+struct List<T>(Vec<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for List<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = List<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<List<T>, A::Error> {
+                let mut out = Vec::with_capacity(a.size_hint().unwrap_or(0));
+                while let Some(Elem(e)) = a.next_element::<Elem<T>>()? {
+                    out.extend(e);
+                }
+                Ok(List(out))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<List<T>, A::Error> {
+                let mut out = Vec::new();
+                while let Some((_, Elem(e))) = a.next_entry::<IgnoredAny, Elem<T>>()? {
+                    out.extend(e);
+                }
+                Ok(List(out))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<List<T>, E> {
+                Ok(List(Vec::new()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<List<T>, E> {
+                Ok(List(Vec::new()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<List<T>, E> {
+                Ok(List(Vec::new()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<List<T>, E> {
+                Ok(List(Vec::new()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<List<T>, E> {
+                Ok(List(Vec::new()))
+            }
+            fn visit_unit<E>(self) -> Result<List<T>, E> {
+                Ok(List(Vec::new()))
+            }
+        }
+        d.deserialize_any(V(PhantomData))
+    }
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+pub struct RawCat {
+    category_id: Lax,
+    category_name: Lax,
+}
+
+/// The fields Play It Up reads from live, VOD and series list items.
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+pub struct RawStream {
+    num: Lax,
+    name: Lax,
+    stream_id: Lax,
+    series_id: Lax,
+    stream_icon: Lax,
+    cover: Lax,
+    epg_channel_id: Lax,
+    category_id: Lax,
+    tv_archive: Lax,
+    tv_archive_duration: Lax,
+    rating: Lax,
+    #[serde(rename = "releaseDate")]
+    release_date: Lax,
+    plot: Lax,
+    container_extension: Lax,
+}
+
+fn base_channel(src: &Source, id: String, kind: StreamKind, s: &RawStream) -> Channel {
     Channel {
         id: format!("{}:{id}", src.id),
         source_id: src.id.clone(),
         provider_id: id,
         kind,
-        name: str_of(s.get("name")).unwrap_or_default(),
+        name: s.name.0.clone().unwrap_or_default(),
         logo: None,
         group: None,
-        group_id: non_empty(s.get("category_id")),
+        group_id: s.category_id.text(),
         url: String::new(),
         epg_channel_id: None,
-        number: int_of(s.get("num")),
+        number: s.num.int(),
         catchup_days: None,
         rating: None,
         release_date: None,
@@ -105,15 +315,14 @@ fn base_channel(src: &Source, id: String, kind: StreamKind, s: &Value) -> Channe
     }
 }
 
-/// Shared tail of live/vod/series mapping: dedupe, group names, category counts.
-fn finish(cats: Vec<Value>, mut channels: Vec<Channel>) -> Catalog {
-    let cats: Vec<(String, String)> = cats
-        .iter()
-        .filter_map(|c| Some((str_of(c.get("category_id"))?, str_of(c.get("category_name")).unwrap_or_default())))
-        .collect();
+/// Shared tail of live/vod/series mapping: drop separators and duplicates, group names,
+/// category counts. Categories keep the provider's order.
+fn finish(cats: Vec<RawCat>, mut channels: Vec<Channel>) -> Catalog {
+    let cats: Vec<(String, String)> =
+        cats.into_iter().filter_map(|c| Some((c.category_id.0?, c.category_name.0.unwrap_or_default()))).collect();
     let names: HashMap<&str, &str> = cats.iter().map(|(id, n)| (id.as_str(), n.as_str())).collect();
     let mut seen = HashSet::new();
-    channels.retain(|c| seen.insert(c.id.clone()));
+    channels.retain(|c| !is_separator(&c.name) && seen.insert(c.id.clone()));
     let mut counts: HashMap<String, usize> = HashMap::new();
     for c in &mut channels {
         if let Some(gid) = &c.group_id {
@@ -121,72 +330,64 @@ fn finish(cats: Vec<Value>, mut channels: Vec<Channel>) -> Catalog {
             *counts.entry(gid.clone()).or_default() += 1;
         }
     }
-    let mut categories: Vec<Category> = cats
+    let categories = cats
         .iter()
         .map(|(id, name)| Category { id: id.clone(), name: name.clone(), count: counts.get(id).copied().unwrap_or(0) })
         .collect();
-    sort_categories(&mut categories);
     Catalog { channels, categories }
 }
 
-pub fn map_live(src: &Source, cats: Value, streams: Value) -> Result<Catalog, String> {
-    let c = creds(src)?;
-    let channels = parse_xtream_list(streams)
+pub fn map_live(src: &Source, cats: Vec<RawCat>, streams: Vec<RawStream>) -> Catalog {
+    let channels = streams
         .iter()
         .filter_map(|s| {
-            let id = str_of(s.get("stream_id"))?;
-            let mut ch = base_channel(src, id.clone(), StreamKind::Live, s);
-            ch.logo = str_of(s.get("stream_icon")).and_then(|l| normalize_url(&l));
-            ch.url = stream_url(&c, "live", &id, "m3u8");
-            ch.epg_channel_id = non_empty(s.get("epg_channel_id"));
-            if int_of(s.get("tv_archive")) == Some(1) {
-                ch.catchup_days = int_of(s.get("tv_archive_duration"));
+            let id = s.stream_id.0.clone()?;
+            let mut ch = base_channel(src, id, StreamKind::Live, s);
+            ch.logo = s.stream_icon.0.as_deref().and_then(normalize_url);
+            ch.epg_channel_id = s.epg_channel_id.text();
+            if s.tv_archive.int() == Some(1) {
+                ch.catchup_days = s.tv_archive_duration.int();
             }
             Some(ch)
         })
         .collect();
-    Ok(finish(parse_xtream_list(cats), channels))
+    finish(cats, channels)
 }
 
-pub fn map_vod(src: &Source, cats: Value, streams: Value) -> Result<Catalog, String> {
-    let c = creds(src)?;
-    let channels = parse_xtream_list(streams)
+pub fn map_vod(src: &Source, cats: Vec<RawCat>, streams: Vec<RawStream>) -> Catalog {
+    let channels = streams
         .iter()
         .filter_map(|s| {
-            let id = str_of(s.get("stream_id"))?;
-            let ext = non_empty(s.get("container_extension")).unwrap_or_else(|| "mp4".into());
-            let mut ch = base_channel(src, id.clone(), StreamKind::Movie, s);
-            ch.logo = str_of(s.get("stream_icon")).and_then(|l| normalize_url(&l));
-            ch.url = stream_url(&c, "movie", &id, &ext);
-            ch.rating = str_of(s.get("rating"));
-            ch.release_date = str_of(s.get("releaseDate"));
-            ch.plot = str_of(s.get("plot"));
-            ch.container_extension = Some(ext);
+            let id = s.stream_id.0.clone()?;
+            let mut ch = base_channel(src, id, StreamKind::Movie, s);
+            ch.logo = s.stream_icon.0.as_deref().and_then(normalize_url);
+            ch.rating = s.rating.0.clone();
+            ch.release_date = s.release_date.0.clone();
+            ch.plot = s.plot.0.clone();
+            ch.container_extension = Some(s.container_extension.text().unwrap_or_else(|| "mp4".into()));
             Some(ch)
         })
         .collect();
-    Ok(finish(parse_xtream_list(cats), channels))
+    finish(cats, channels)
 }
 
-pub fn map_series(src: &Source, cats: Value, streams: Value) -> Result<Catalog, String> {
-    creds(src)?;
-    let channels = parse_xtream_list(streams)
+pub fn map_series(src: &Source, cats: Vec<RawCat>, streams: Vec<RawStream>) -> Catalog {
+    let channels = streams
         .iter()
         .filter_map(|s| {
-            let id = str_of(s.get("series_id"))?;
+            let id = s.series_id.0.clone()?;
             let mut ch = base_channel(src, id, StreamKind::Series, s);
-            ch.logo = str_of(s.get("cover")).and_then(|l| normalize_url(&l));
-            ch.rating = str_of(s.get("rating"));
-            ch.release_date = str_of(s.get("releaseDate"));
-            ch.plot = str_of(s.get("plot"));
+            ch.logo = s.cover.0.as_deref().and_then(normalize_url);
+            ch.rating = s.rating.0.clone();
+            ch.release_date = s.release_date.0.clone();
+            ch.plot = s.plot.0.clone();
             Some(ch)
         })
         .collect();
-    Ok(finish(parse_xtream_list(cats), channels))
+    finish(cats, channels)
 }
 
-pub fn map_series_info(src: &Source, series_id: &str, raw: &Value) -> Result<SeriesInfo, String> {
-    let c = creds(src)?;
+pub fn map_series_info(src: &Source, series_id: &str, raw: &Value) -> SeriesInfo {
     let meta = raw.get("info").cloned().unwrap_or(Value::Null);
     let show_name = str_of(meta.get("name"));
 
@@ -212,7 +413,7 @@ pub fn map_series_info(src: &Source, series_id: &str, raw: &Value) -> Result<Ser
                 channel: Channel {
                     id: format!("{}:ep:{ep_id}", src.id),
                     source_id: src.id.clone(),
-                    url: stream_url(&c, "series", &ep_id, &ext),
+                    url: String::new(),
                     provider_id: ep_id,
                     kind: StreamKind::Series,
                     name: title,
@@ -255,7 +456,7 @@ pub fn map_series_info(src: &Source, series_id: &str, raw: &Value) -> Result<Ser
     }
     seasons.sort_by_key(|s| s.season_number);
 
-    Ok(SeriesInfo {
+    SeriesInfo {
         series_id: series_id.to_string(),
         name: show_name.unwrap_or_else(|| "Series".into()),
         cover: str_of(meta.get("cover")).and_then(|l| normalize_url(&l)),
@@ -265,7 +466,23 @@ pub fn map_series_info(src: &Source, series_id: &str, raw: &Value) -> Result<Ser
         genre: str_of(meta.get("genre")),
         seasons,
         episodes,
-    })
+    }
+}
+
+/// `get_vod_info`: some panels answer `"info": []` when they have nothing.
+pub fn map_vod_info(raw: &Value) -> MovieInfo {
+    let info = raw.get("info").filter(|i| i.is_object());
+    let f = |k: &str| non_empty(info.and_then(|i| i.get(k))).map(|s| s.trim().to_string());
+    MovieInfo {
+        plot: f("plot").or_else(|| f("description")),
+        genre: f("genre"),
+        cast: f("cast").or_else(|| f("actors")),
+        director: f("director"),
+        release_date: f("releasedate").or_else(|| f("release_date")),
+        rating: f("rating"),
+        duration_secs: int_of(info.and_then(|i| i.get("duration_secs"))).filter(|d| *d > 0),
+        poster: f("movie_image").or_else(|| f("cover_big")).and_then(|l| normalize_url(&l)),
+    }
 }
 
 fn decode_b64(s: String) -> String {
@@ -293,54 +510,69 @@ pub fn map_short_epg(raw: Value) -> Vec<EpgEntry> {
     out
 }
 
+/// Checks the login; on success, a one-line account summary.
 pub fn authenticate(src: &Source) -> Result<String, String> {
     let c = creds(src)?;
-    let info: Value = get_json(&api_url(&c, &[]))?;
+    let info: Value = api(&api_url(&c, &[]))?;
     let user = info.get("user_info");
-    let status = str_of(user.and_then(|u| u.get("status"))).unwrap_or_else(|| "unknown".into());
-    if int_of(user.and_then(|u| u.get("auth"))) != Some(1) {
-        return Err(str_of(user.and_then(|u| u.get("message")))
-            .unwrap_or_else(|| format!("Authentication failed (status: {status}).")));
+    let field = |k: &str| user.and_then(|u| u.get(k));
+    if int_of(field("auth")) != Some(1) {
+        return Err(non_empty(field("message"))
+            .unwrap_or_else(|| "Wrong username or password, or the account is no longer active.".into()));
     }
-    Ok(format!("Connected as {} ({status}).", c.username))
+    let mut parts = vec![format!("Connected as {}", c.username)];
+    parts.extend(non_empty(field("status")));
+    if let Some(day) = int_of(field("exp_date")).filter(|t| *t > 0).and_then(|t| chrono::DateTime::from_timestamp(t, 0)) {
+        parts.push(format!("expires {}", day.format("%b %-d, %Y")));
+    }
+    if let Some(n) = int_of(field("max_connections")).filter(|n| *n > 0) {
+        parts.push(if n == 1 { "1 connection at a time".into() } else { format!("{n} connections at a time") });
+    }
+    Ok(parts.join(" · ") + ".")
 }
 
 /// Categories (optional on some panels: failure → empty) and streams, fetched in parallel.
-fn fetch_pair(src: &Source, cat_action: &str, list_action: &str) -> Result<(Value, Value), String> {
+fn fetch_pair(src: &Source, cat_action: &str, list_action: &str) -> Result<(Vec<RawCat>, Vec<RawStream>), String> {
     let c = creds(src)?;
     let (cat_url, list_url) = (api_url(&c, &[("action", cat_action)]), api_url(&c, &[("action", list_action)]));
     std::thread::scope(|s| {
-        let cats = s.spawn(|| get_json::<Value>(&cat_url).unwrap_or(Value::Null));
-        let streams = get_json::<Value>(&list_url)?;
-        Ok((cats.join().unwrap_or(Value::Null), streams))
+        let cats = s.spawn(|| api::<List<RawCat>>(&cat_url).map(|l| l.0).unwrap_or_default());
+        let streams = api::<List<RawStream>>(&list_url)?.0;
+        Ok((cats.join().unwrap_or_default(), streams))
     })
 }
 
 pub fn fetch_live(src: &Source) -> Result<Catalog, String> {
     let (cats, streams) = fetch_pair(src, "get_live_categories", "get_live_streams")?;
-    map_live(src, cats, streams)
+    Ok(map_live(src, cats, streams))
 }
 
 pub fn fetch_vod(src: &Source) -> Result<Catalog, String> {
     let (cats, streams) = fetch_pair(src, "get_vod_categories", "get_vod_streams")?;
-    map_vod(src, cats, streams)
+    Ok(map_vod(src, cats, streams))
 }
 
 pub fn fetch_series(src: &Source) -> Result<Catalog, String> {
     let (cats, streams) = fetch_pair(src, "get_series_categories", "get_series")?;
-    map_series(src, cats, streams)
+    Ok(map_series(src, cats, streams))
 }
 
 pub fn fetch_series_info(src: &Source, series_id: &str) -> Result<SeriesInfo, String> {
     let c = creds(src)?;
-    let raw: Value = get_json(&api_url(&c, &[("action", "get_series_info"), ("series_id", series_id)]))?;
-    map_series_info(src, series_id, &raw)
+    let raw: Value = api(&api_url(&c, &[("action", "get_series_info"), ("series_id", series_id)]))?;
+    Ok(map_series_info(src, series_id, &raw))
+}
+
+pub fn fetch_vod_info(src: &Source, vod_id: &str) -> Result<MovieInfo, String> {
+    let c = creds(src)?;
+    let raw: Value = api(&api_url(&c, &[("action", "get_vod_info"), ("vod_id", vod_id)]))?;
+    Ok(map_vod_info(&raw))
 }
 
 pub fn short_epg(src: &Source, stream_id: &str, limit: u32) -> Result<Vec<EpgEntry>, String> {
     let c = creds(src)?;
     let limit = limit.to_string();
-    let raw: Value = get_json(&api_url(&c, &[("action", "get_short_epg"), ("stream_id", stream_id), ("limit", &limit)]))?;
+    let raw: Value = api(&api_url(&c, &[("action", "get_short_epg"), ("stream_id", stream_id), ("limit", &limit)]))?;
     Ok(map_short_epg(raw))
 }
 
@@ -363,6 +595,10 @@ mod tests {
         }
     }
 
+    fn list<T: DeserializeOwned>(v: Value) -> Vec<T> {
+        serde_json::from_value::<List<T>>(v).unwrap().0
+    }
+
     #[test]
     fn builds_urls() {
         let s = src();
@@ -373,14 +609,16 @@ mod tests {
 
     #[test]
     fn maps_live_from_object_list_with_string_ids() {
-        let cats = json!([{"category_id": 2, "category_name": "US | News"}, {"category_id": "1", "category_name": "Empty"}]);
+        let cats = json!([{"category_id": 2, "category_name": "US | News"}, {"category_id": "1", "category_name": "Empty"}, "junk"]);
         let streams = json!({
             "a": {"num": "3", "name": "CNN", "stream_id": "10", "stream_icon": "", "epg_channel_id": "cnn",
-                  "category_id": "2", "tv_archive": "1", "tv_archive_duration": "7"},
+                  "category_id": "2", "tv_archive": "1", "tv_archive_duration": "7", "extra": {"deep": [1, 2]}},
             "b": {"name": "CNN dup", "stream_id": 10, "category_id": "2"},
-            "c": {"name": "No id"}
+            "c": {"name": "No id"},
+            "d": {"name": "##### NEWS #####", "stream_id": 11, "category_id": "2"},
+            "e": 5
         });
-        let cat = map_live(&src(), cats, streams).unwrap();
+        let cat = map_live(&src(), list(cats), list(streams));
         assert_eq!(cat.channels.len(), 1);
         let ch = &cat.channels[0];
         assert_eq!(ch.id, "s:10");
@@ -388,17 +626,24 @@ mod tests {
         assert_eq!(ch.group.as_deref(), Some("US | News"));
         assert_eq!(ch.catchup_days, Some(7));
         assert_eq!(ch.logo, None);
-        assert_eq!(ch.url, "http://host:8080/live/u%20ser/p%26w/10.m3u8");
-        assert_eq!(cat.categories[0].name, "Empty");
-        assert_eq!(cat.categories[1].count, 1);
+        assert_eq!(ch.url, "");
+        assert_eq!(play_url(&src(), ch).unwrap(), "http://host:8080/live/u%20ser/p%26w/10.m3u8");
+        // Provider order, not alphabetical.
+        assert_eq!(cat.categories[0].name, "US | News");
+        assert_eq!(cat.categories[0].count, 1);
+        assert_eq!(cat.categories[1].count, 0);
     }
 
     #[test]
     fn maps_vod() {
-        let cat = map_vod(&src(), Value::Null, json!([{"name": "M", "stream_id": 5, "rating": 7.5, "container_extension": "mkv"}])).unwrap();
-        assert_eq!(cat.channels[0].url, "http://host:8080/movie/u%20ser/p%26w/5.mkv");
+        let cat = map_vod(&src(), Vec::new(), list(json!([{"name": "M", "stream_id": 5, "rating": 7.5, "container_extension": "mkv"}])));
+        assert_eq!(play_url(&src(), &cat.channels[0]).unwrap(), "http://host:8080/movie/u%20ser/p%26w/5.mkv");
         assert_eq!(cat.channels[0].rating.as_deref(), Some("7.5"));
         assert!(cat.categories.is_empty());
+        let info = map_vod_info(&json!({"info": {"plot": " Heist ", "movie_image": "i.example/p.jpg", "duration_secs": "5400", "cast": ""}}));
+        assert_eq!((info.plot.as_deref(), info.duration_secs, info.cast), (Some("Heist"), Some(5400), None));
+        assert_eq!(info.poster.as_deref(), Some("http://i.example/p.jpg"));
+        assert_eq!(map_vod_info(&json!({"info": []})), MovieInfo::default());
     }
 
     #[test]
@@ -415,7 +660,7 @@ mod tests {
                 "2": [{"id": "201", "episode_num": 1, "title": "Back"}]
             }
         });
-        let info = map_series_info(&src(), "9", &raw).unwrap();
+        let info = map_series_info(&src(), "9", &raw);
         assert_eq!(info.name, "Show");
         assert_eq!(info.cover.as_deref(), Some("http://img.example/c.jpg"));
         let seasons: Vec<_> = info.seasons.iter().map(|s| (s.season_number, s.episode_count, s.name.is_some())).collect();
@@ -427,7 +672,8 @@ mod tests {
         assert_eq!(s1[0].plot.as_deref(), Some("Begins"));
         assert_eq!(s1[1].channel.name, "Episode 2");
         assert_eq!(s1[1].channel.id, "s:ep:102");
-        assert_eq!(s1[1].channel.url, "http://host:8080/series/u%20ser/p%26w/102.mkv");
+        assert!(s1[1].channel.is_episode() && !s1[1].channel.is_show());
+        assert_eq!(play_url(&src(), &s1[1].channel).unwrap(), "http://host:8080/series/u%20ser/p%26w/102.mkv");
     }
 
     #[test]

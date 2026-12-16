@@ -81,8 +81,9 @@ pub struct Channel {
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
-    /// Playable URL; empty for a series (open its episodes instead).
-    #[serde(default)]
+    /// Playable URL for M3U entries. Empty for Xtream: those URLs carry the password, so
+    /// they are built at play time (`xtream::play_url`) and never saved.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epg_channel_id: Option<String>,
@@ -103,7 +104,11 @@ pub struct Channel {
 impl Channel {
     /// A series entry from the catalog (not an episode): opens the show page.
     pub fn is_show(&self) -> bool {
-        self.kind == StreamKind::Series && self.url.is_empty()
+        self.kind == StreamKind::Series && !self.is_episode()
+    }
+
+    pub fn is_episode(&self) -> bool {
+        self.kind == StreamKind::Series && self.id.contains(":ep:")
     }
 }
 
@@ -133,6 +138,43 @@ pub struct EpgEntry {
     pub end: i64,
 }
 
+/// Extra details for a movie (Xtream `get_vod_info`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MovieInfo {
+    pub plot: Option<String>,
+    pub genre: Option<String>,
+    pub cast: Option<String>,
+    pub director: Option<String>,
+    pub release_date: Option<String>,
+    pub rating: Option<String>,
+    pub duration_secs: Option<i64>,
+    pub poster: Option<String>,
+}
+
+/// How far a movie or episode was watched, in seconds.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Progress {
+    pub pos: f64,
+    pub dur: f64,
+    /// Unix milliseconds of the last update.
+    pub at: i64,
+}
+
+impl Progress {
+    pub fn finished(&self) -> bool {
+        self.dur > 0.0 && self.pos >= self.dur * 0.95
+    }
+
+    /// Where to resume, if far enough in to be worth it and not finished.
+    pub fn resume_at(&self) -> Option<f64> {
+        (self.pos >= 30.0 && !self.finished()).then(|| (self.pos - 5.0).max(0.0))
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.dur > 0.0 { (self.pos / self.dur).clamp(0.0, 1.0) as f32 } else { 0.0 }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Season {
@@ -153,7 +195,7 @@ pub struct SeriesInfo {
     pub genre: Option<String>,
     /// Sorted by season number.
     pub seasons: Vec<Season>,
-    /// Episodes as playable channels (kind Series, url set), grouped by season number,
+    /// Episodes as playable channels (kind Series, id `{source}:ep:{id}`), grouped by season number,
     /// each list sorted by episode number. `group` holds the show name.
     pub episodes: std::collections::BTreeMap<i64, Vec<Episode>>,
 }

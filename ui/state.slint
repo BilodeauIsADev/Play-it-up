@@ -13,6 +13,8 @@ export struct Item {
     kind: int,
     rating: string,
     num: string,
+    // Watched fraction of a movie or episode; 0 when not started.
+    progress: float,
 }
 
 export struct Cat {
@@ -67,6 +69,8 @@ export struct Listing {
     // Shown instead of the grid when there is nothing to list.
     empty: string,
     filtered: bool,
+    // A line above the list, e.g. why the filter was set aside.
+    note: string,
 }
 
 export struct Episode {
@@ -75,6 +79,7 @@ export struct Episode {
     sub: string,
     plot: string,
     art: string,
+    progress: float,
 }
 
 export struct Series {
@@ -87,8 +92,25 @@ export struct Series {
     season: int,
     episodes: [Episode],
     cta: string,
+    // The episode the main button plays (next up, or the one to resume).
+    cta-id: string,
     loading: bool,
     error: string,
+}
+
+// A movie's details page.
+export struct Movie {
+    open: bool,
+    item: Item,
+    meta: string,
+    plot: string,
+    credits: string,
+    art: string,
+    cta: string,
+    // There is a saved position: the main button resumes and "Start over" shows.
+    resume: bool,
+    progress: float,
+    loading: bool,
 }
 
 // On Windows the app draws its own title bar, as the old app did; elsewhere the system frame stays.
@@ -107,6 +129,10 @@ export global App {
     in property <bool> ready;
     in property <bool> has-sources;
     in property <bool> has-xtream;
+    // What is still loading, e.g. "Loading movies…"; empty when idle.
+    in property <string> busy;
+    // A details or episodes page scrolled under the top bar.
+    in-out property <bool> overlay-scrolled;
 
     // Lazy data: bindings pass an epoch so they re-ask when new results land.
     in property <int> image-epoch;
@@ -132,6 +158,8 @@ export global App {
     in property <Hero> shows-hero;
     // Live TV shows channel cards instead of the guide.
     in-out property <bool> live-grid;
+    // The highlighted channel on Live TV; follows the player when it changes channel.
+    in-out property <int> live-hot;
     // Favorites and Search show channels as guide rows instead of cards.
     in-out property <bool> channel-list;
     // Favorites and search results, split into channels (wide cards) and titles (posters).
@@ -142,9 +170,17 @@ export global App {
     in property <[Item]> found-vod;
     in property <string> found-note;
     in property <Series> series;
+    in property <Movie> movie;
 
     callback navigate(Page);
+    // Play it (channels, episodes, Continue Watching) or open its page (shows).
     callback activate(Item);
+    // Poster click: movies open their details page; otherwise like activate.
+    callback open(Item);
+    callback close-movie();
+    // true: from the beginning.
+    callback play-movie(bool);
+    callback filter-cats(Page, string);
     callback toggle-fav(string);
     callback cycle-sort();
     callback pick-cat(Page, int);
@@ -183,6 +219,10 @@ export global Player {
     in property <[Track]> audio;
     in property <[Track]> subs;
     in property <[Item]> strip;
+    // Playing an episode of a show opened in the app: previous/next episode apply.
+    in property <bool> episodes;
+    in property <bool> has-prev;
+    in property <bool> has-next;
 
     callback toggle();
     callback stop();
@@ -208,6 +248,8 @@ export struct SourceRow {
     ok: bool,
     busy: bool,
     needs-password: bool,
+    // Shown in amber, e.g. the password is in the settings file (no OS keyring).
+    warn: string,
 }
 
 export struct Opt {
@@ -228,7 +270,7 @@ export struct UpdateView {
 export global Prefs {
     in property <string> version;
     in property <[SourceRow]> sources;
-    in property <string> form-error;
+    in-out property <string> form-error;
     in property <bool> saving;
     in property <bool> libmpv-ok;
     in property <string> libmpv-status;
@@ -242,11 +284,20 @@ export global Prefs {
     in property <[Opt]> languages;
     in property <string> filter-summary;
     in property <UpdateView> update;
-    // The add-source form is open; the top bar's + button opens it too.
+    // The source form is open (to add, or to edit `editing`); the top bar's + button opens it too.
     in-out property <bool> adding;
+    in-out property <string> editing;
+    // 0 Xtream Codes, 1 M3U URL.
+    in-out property <int> form-kind;
+    in-out property <string> form-name;
+    in-out property <string> form-server;
+    in-out property <string> form-user;
+    in-out property <string> form-pass;
+    in-out property <string> form-url;
+    in-out property <string> form-epg;
 
-    // kind: "xtream" or "m3u"
-    callback add-source(string, string, string, string, string, string, string);
+    callback save-source();
+    callback edit-source(string);
     callback test-source(string);
     callback refresh-source(string);
     callback remove-source(string);

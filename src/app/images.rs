@@ -3,8 +3,10 @@
 
 use super::lazy::Lazy;
 use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Images = Rc<Lazy<Image, String, SharedPixelBuffer<Rgba8Pixel>>>;
 
@@ -19,16 +21,17 @@ pub fn new(on_ready: impl Fn() + 'static) -> Images {
     let _ = std::fs::create_dir_all(&dir);
     let prune_dir = dir.clone();
     std::thread::spawn(move || prune(&prune_dir));
+    // ~240 decoded pictures (at most 320×480 each) covers every card on a full Home page.
     Lazy::new(
         6,
-        500,
+        240,
         move |key: String| {
             // "#blur" asks for a soft backdrop version of the same picture.
             let (url, blur) = match key.strip_suffix("#blur") {
                 Some(u) => (u, true),
                 None => (key.as_str(), false),
             };
-            decode(&fetch(url, &dir)?, blur)
+            decode(&fetch(&sized(url), &dir)?, blur)
         },
         Image::from_rgba8,
         on_ready,
@@ -43,12 +46,23 @@ pub fn get(images: &Images, key: &str) -> Image {
     images.get(key, || Some(key.to_string())).unwrap_or_default()
 }
 
+/// TMDB serves full-size originals (megabytes) unless asked for a size; cards need ~500 px.
+fn sized(url: &str) -> Cow<'_, str> {
+    let Some(at) = url.find("image.tmdb.org/t/p/").map(|i| i + "image.tmdb.org/t/p/".len()) else { return url.into() };
+    match url[at..].find('/') {
+        Some(end) if &url[at..at + end] != "w500" => format!("{}w500{}", &url[..at], &url[at + end..]).into(),
+        _ => url.into(),
+    }
+}
+
 fn fetch(url: &str, dir: &Path) -> Option<Vec<u8>> {
     let path = dir.join(format!("{:016x}", fnv1a(url)));
     if let Ok(bytes) = std::fs::read(&path) {
         return Some(bytes);
     }
-    let part = path.with_extension("part");
+    // A card and its blurred backdrop can fetch the same URL at once; each needs its own file.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let part = path.with_extension(format!("{}.part", NEXT.fetch_add(1, Ordering::Relaxed)));
     match crate::core::net::download_to(url, &part, &mut |_, _| {}) {
         Ok(()) => {
             let _ = std::fs::rename(&part, &path);
@@ -63,10 +77,40 @@ fn fetch(url: &str, dir: &Path) -> Option<Vec<u8>> {
 
 fn decode(bytes: &[u8], blur: bool) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     let img = image::load_from_memory(bytes).ok().or_else(|| svg(bytes))?;
-    // Cards are at most ~300 px wide on a 2x screen; backdrops are blurred anyway.
-    let img = if blur { img.thumbnail(96, 96).blur(3.0) } else { img.thumbnail(360, 540) };
-    let rgba = img.to_rgba8();
+    // Cards are about 170 px wide, ~340 px on a 2x screen; backdrops are blurred anyway.
+    let img = if blur { img.thumbnail(96, 96).blur(3.0) } else { img.thumbnail(320, 480) };
+    let mut rgba = img.to_rgba8();
+    if !blur {
+        plate_if_dark(&mut rgba);
+    }
     Some(SharedPixelBuffer::clone_from_slice(rgba.as_raw(), rgba.width(), rgba.height()))
+}
+
+/// A dark logo on a transparent background vanishes on the black UI: put it on a light plate.
+/// shortcut: the plate is the logo's own rectangle, not the card's shape; fine for logos.
+fn plate_if_dark(img: &mut image::RgbaImage) {
+    let (mut clear, mut solid, mut lum) = (0u64, 0u64, 0f64);
+    for p in img.pixels() {
+        let [r, g, b, a] = p.0;
+        if a < 32 {
+            clear += 1;
+        } else if a >= 128 {
+            solid += 1;
+            lum += 0.2126 * r as f64 + 0.7152 * g as f64 + 0.0722 * b as f64;
+        }
+    }
+    let total = (img.width() as u64 * img.height() as u64).max(1);
+    if solid == 0 || clear * 4 < total || lum / solid as f64 > 80.0 {
+        return;
+    }
+    const BG: f32 = 236.0;
+    for p in img.pixels_mut() {
+        let a = p.0[3] as f32 / 255.0;
+        for c in &mut p.0[..3] {
+            *c = (*c as f32 * a + BG * (1.0 - a)).round() as u8;
+        }
+        p.0[3] = 255;
+    }
 }
 
 /// Rasterize an SVG logo at card size; `decode` scales it like any other picture.
@@ -126,13 +170,27 @@ mod tests {
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let card = super::decode(&png, false).unwrap();
-        assert_eq!((card.width(), card.height()), (360, 540));
+        assert_eq!((card.width(), card.height()), (320, 480));
+        assert_eq!(card.as_slice()[0], slint::Rgba8Pixel { r: 10, g: 20, b: 30, a: 255 }, "opaque art is untouched");
         let blur = super::decode(&png, true).unwrap();
         assert!(blur.width() <= 96 && blur.height() <= 96);
         assert!(super::decode(b"not an image", false).is_none());
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#f00"/></svg>"##;
         let logo = super::decode(svg, false).unwrap();
-        assert_eq!((logo.width(), logo.height()), (360, 180));
+        assert_eq!((logo.width(), logo.height()), (320, 160));
         assert_eq!(logo.as_slice()[0], slint::Rgba8Pixel { r: 255, g: 0, b: 0, a: 255 });
+        // Black text on transparent gets a light plate.
+        let dark = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="10" height="10" fill="#000"/></svg>"##;
+        let plated = super::decode(dark, false).unwrap();
+        let px = plated.as_slice();
+        assert_eq!((px[0].a, px[px.len() - 1].r), (255, 236));
+    }
+
+    #[test]
+    fn sizes_tmdb() {
+        assert_eq!(super::sized("https://image.tmdb.org/t/p/original/abc.jpg"), "https://image.tmdb.org/t/p/w500/abc.jpg");
+        assert_eq!(super::sized("http://image.tmdb.org/t/p/w1280/x.jpg"), "http://image.tmdb.org/t/p/w500/x.jpg");
+        assert_eq!(super::sized("https://image.tmdb.org/t/p/w500/x.jpg"), "https://image.tmdb.org/t/p/w500/x.jpg");
+        assert_eq!(super::sized("http://cdn.example/a.png"), "http://cdn.example/a.png");
     }
 }

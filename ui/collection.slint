@@ -49,14 +49,16 @@ component Sections inherits VerticalLayout {
 }
 
 export component FavoritesPage inherits Rectangle {
+    out property <bool> scrolled: flick.content-y < -8px;
     private property <int> total: App.fav-live.length + App.fav-vod.length;
     if self.total == 0: Notice {
         title: "No favorites yet";
         text: "Tap the heart on any channel, movie or show to keep it here.";
     }
-    if self.total > 0: Flickable {
+    flick := Flickable {
         x: 0;
         y: 0;
+        visible: root.total > 0;
         content-height: col.preferred-height;
         col := VerticalLayout {
             width: root.width;
@@ -74,7 +76,7 @@ export component FavoritesPage inherits Rectangle {
             }
 
             Text {
-                text: root.total == 1 ? "1 saved title" : root.total + " saved titles";
+                text: root.total == 1 ? "1 favorite" : root.total + " favorites";
                 color: Theme.ink3;
                 font-size: 15px;
             }
@@ -93,12 +95,13 @@ export component FavoritesPage inherits Rectangle {
 
 export component SearchPage inherits Rectangle {
     in-out property <bool> active;
+    out property <bool> scrolled: flick.content-y < -8px;
     changed active => {
         if (self.active) {
             input.focus();
         }
     }
-    Flickable {
+    flick := Flickable {
         x: 0;
         y: 0;
         content-height: col.preferred-height;

@@ -7,9 +7,11 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const QUEUE_CAP: usize = 400;
+/// A failed load (network hiccup, overloaded host) is retried after this long.
+const RETRY_AFTER: Duration = Duration::from_secs(120);
 
 struct Jobs<I> {
     q: Mutex<VecDeque<(String, I)>>,
@@ -19,6 +21,7 @@ struct Jobs<I> {
 struct St<T> {
     cache: HashMap<String, (T, u64)>,
     pending: HashSet<String>,
+    failed: HashMap<String, Instant>,
     tick: u64,
 }
 
@@ -35,7 +38,7 @@ pub struct Lazy<T, I, R> {
 
 impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T, I, R> {
     /// `fetch` runs on worker threads; `None` (failure) caches `T::default()` so
-    /// it isn't retried every frame. `on_ready` should bump the epoch.
+    /// it isn't retried every frame, only after RETRY_AFTER. `on_ready` should bump the epoch.
     pub fn new(
         threads: usize,
         cap: usize,
@@ -70,7 +73,7 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
                 .expect("spawn loader thread");
         }
         Rc::new_cyclic(|me| Lazy {
-            st: RefCell::new(St { cache: HashMap::new(), pending: HashSet::new(), tick: 0 }),
+            st: RefCell::new(St { cache: HashMap::new(), pending: HashSet::new(), failed: HashMap::new(), tick: 0 }),
             jobs,
             rx,
             convert: Box::new(convert),
@@ -86,6 +89,10 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
         let mut st = self.st.borrow_mut();
         st.tick += 1;
         let tick = st.tick;
+        if st.failed.get(key).is_some_and(|at| at.elapsed() > RETRY_AFTER) {
+            st.failed.remove(key);
+            st.cache.remove(key);
+        }
         if let Some((v, used)) = st.cache.get_mut(key) {
             *used = tick;
             return Some(v.clone());
@@ -121,6 +128,7 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
         let mut st = self.st.borrow_mut();
         st.cache.clear();
         st.pending.clear();
+        st.failed.clear();
         self.jobs.q.lock().unwrap().clear();
     }
 
@@ -131,6 +139,9 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
             while let Ok((key, r)) = self.rx.try_recv() {
                 // Results for keys cleared meanwhile are stale; drop them.
                 if st.pending.remove(&key) {
+                    if r.is_none() {
+                        st.failed.insert(key.clone(), Instant::now());
+                    }
                     let v = r.map(&self.convert).unwrap_or_default();
                     let tick = st.tick;
                     st.cache.insert(key, (v, tick));
@@ -143,6 +154,7 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
                 let drop_n = st.cache.len() - self.cap * 4 / 5;
                 for (_, k) in by_age.into_iter().take(drop_n) {
                     st.cache.remove(&k);
+                    st.failed.remove(&k);
                 }
             }
             if st.pending.is_empty() {

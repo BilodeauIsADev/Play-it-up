@@ -5,16 +5,24 @@ import { HomePage } from "home.slint";
 import { LivePage } from "live.slint";
 import { BrowsePage } from "browse.slint";
 import { FavoritesPage, SearchPage } from "collection.slint";
-import { SeriesPage } from "series.slint";
+import { SeriesPage, MoviePage } from "series.slint";
 import { SettingsPage } from "settings.slint";
 import { PlayerPage, MiniPlayer } from "player.slint";
 
 export { App, Player, Prefs, Win }
 
 component TopBar inherits Rectangle {
+    // True once the page under the bar has scrolled: the bar turns solid so cards don't show through.
+    in property <bool> solid;
+    private property <bool> narrow: root.width < 1200px;
     height: 72px;
     // Strong enough to keep the tabs legible over scrolled cards (no backdrop blur in Slint).
     background: @linear-gradient(180deg, #000000f0 0%, #000000c0 65%, #00000000 100%);
+    Rectangle {
+        background: #000000eb;
+        opacity: root.solid ? 1 : 0;
+        animate opacity { duration: 180ms; }
+    }
     // Drag the window by the bar and double-click to maximize, like a system title bar.
     WindowMoveArea {
         enabled: Win.custom;
@@ -30,7 +38,7 @@ component TopBar inherits Rectangle {
             padding-right: 32px;
             padding-top: Win.custom ? 32px : 0px;
             HorizontalLayout {
-                width: 280px;
+                width: root.narrow ? 44px : 280px;
                 spacing: 10px;
                 alignment: start;
                 VerticalLayout {
@@ -42,7 +50,7 @@ component TopBar inherits Rectangle {
                     }
                 }
 
-                Text {
+                if !root.narrow: Text {
                     text: "Play It Up";
                     color: Theme.ink;
                     font-size: 15px;
@@ -64,7 +72,7 @@ component TopBar inherits Rectangle {
                     alignment: center;
                     Tab {
                         text: t.label;
-                        on: App.page == t.page && !App.series.open;
+                        on: App.page == t.page && !App.series.open && !App.movie.open;
                         clicked => {
                             App.navigate(t.page);
                         }
@@ -73,7 +81,7 @@ component TopBar inherits Rectangle {
             }
 
             HorizontalLayout {
-                width: 280px;
+                width: root.narrow ? 200px : 280px;
                 spacing: 6px;
                 alignment: end;
                 if App.update-nudge != "": VerticalLayout {
@@ -86,7 +94,7 @@ component TopBar inherits Rectangle {
                         }
                     }
                 }
-                if App.page == Page.live || App.page == Page.movies || App.page == Page.shows || App.page == Page.favorites: VerticalLayout {
+                if !root.narrow && (App.page == Page.live || App.page == Page.movies || App.page == Page.shows || App.page == Page.favorites): VerticalLayout {
                     alignment: center;
                     RoundBtn {
                         glass: false;
@@ -200,11 +208,15 @@ export component AppWindow inherits Window {
                     return accept;
                 }
                 if (e.text == Key.PageUp || e.text == Key.PageDown) {
-                    if (Player.live) {
+                    if (Player.live || Player.episodes) {
                         Player.step(e.text == Key.PageUp ? -1 : 1);
                     }
                     return accept;
                 }
+            }
+            if (e.text == Key.Escape && App.movie.open) {
+                App.close-movie();
+                return accept;
             }
             if (e.text == Key.Escape && App.series.open) {
                 App.close-series();
@@ -214,7 +226,7 @@ export component AppWindow inherits Window {
         }
         Rectangle {
             visible: !root.full-player;
-            HomePage {
+            home := HomePage {
                 visible: App.page == Page.home;
             }
 
@@ -238,22 +250,45 @@ export component AppWindow inherits Window {
                 noun: "TV shows";
             }
 
-            FavoritesPage {
+            fav := FavoritesPage {
                 visible: App.page == Page.favorites;
             }
 
-            SearchPage {
+            search := SearchPage {
                 visible: App.page == Page.search;
                 active: App.page == Page.search && !root.full-player;
             }
 
-            SettingsPage {
+            settings := SettingsPage {
                 visible: App.page == Page.settings;
             }
 
             if App.series.open: SeriesPage { }
+            if App.movie.open: MoviePage { }
             TopBar {
                 y: 0;
+                solid: App.series.open || App.movie.open ? App.overlay-scrolled
+                    : App.page == Page.home ? home.scrolled
+                    : App.page == Page.favorites ? fav.scrolled
+                    : App.page == Page.search ? search.scrolled
+                    : App.page == Page.settings ? settings.scrolled : false;
+            }
+
+            // Background work (catalog loads, refreshes) shows here so it is never silent.
+            if App.busy != "": Rectangle {
+                x: 24px;
+                y: parent.height - self.height - 24px;
+                width: busy-text.preferred-width + 32px;
+                height: 36px;
+                border-radius: 18px;
+                background: #1c1c1ee6;
+                border-width: 1px;
+                border-color: #ffffff1a;
+                busy-text := Text {
+                    text: App.busy;
+                    color: Theme.ink2;
+                    font-size: 13px;
+                }
             }
 
             if Player.active && Player.mini: MiniPlayer {

@@ -1,5 +1,5 @@
 import { Theme, Icons } from "theme.slint";
-import { App, Hero, NowInfo, Page, Rail } from "state.slint";
+import { App, Hero, NowInfo, Page, Prefs, Rail } from "state.slint";
 import { Backdrop, Btn, RoundBtn, Shelf, Notice, Meta } from "kit.slint";
 
 // Eyebrow, title, meta, synopsis and actions over a backdrop.
@@ -12,6 +12,9 @@ export component HeroCopy inherits VerticalLayout {
     // A live channel shows the programme on air, from the guide.
     private property <NowInfo> now: self.hero.item.kind == 0 ? App.now-on(self.hero.item.id, App.epg-epoch, App.clock) : { progress: -1 };
     private property <bool> on-air: self.now.progress >= 0;
+    private property <string> title: self.on-air ? self.now.title : self.hero.item.title;
+    // Long titles step down a size so they fit in two lines.
+    private property <length> size: self.title.character-count > 40 ? self.title-size * 0.6 : self.title.character-count > 22 ? self.title-size * 0.78 : self.title-size;
     spacing: 0;
     alignment: end;
     if root.hero.eyebrow != "": Text {
@@ -22,14 +25,14 @@ export component HeroCopy inherits VerticalLayout {
         letter-spacing: 1.7px;
     }
     Text {
-        text: root.on-air ? root.now.title : root.hero.item.title;
+        text: root.title;
         color: Theme.ink;
-        font-size: root.title-size;
+        font-size: root.size;
         font-weight: 700;
-        letter-spacing: root.title-size * -0.035;
+        letter-spacing: root.size * -0.035;
         wrap: word-wrap;
         overflow: elide;
-        max-height: root.title-size * 2.1;
+        max-height: root.size * 2.3;
     }
 
     if root.on-air || root.hero.meta != "": VerticalLayout {
@@ -110,6 +113,8 @@ component RailView inherits VerticalLayout {
 }
 
 export component HomePage inherits Rectangle {
+    // Scrolled under the top bar, which then gets a solid backdrop.
+    out property <bool> scrolled: flick.content-y < -8px;
     private property <length> hero-h: max(520px, min(680px, self.height * 0.76));
     if App.ready && !App.has-sources: Rectangle {
         Backdrop {
@@ -127,15 +132,17 @@ export component HomePage inherits Rectangle {
                     text: "Add a source";
                     icon: Icons.plus;
                     clicked => {
+                        Prefs.adding = true;
                         App.navigate(Page.settings);
                     }
                 }
             }
         }
     }
-    if App.has-sources: Flickable {
+    flick := Flickable {
         x: 0;
         y: 0;
+        visible: App.has-sources;
         content-height: col.preferred-height;
         col := VerticalLayout {
             width: root.width;

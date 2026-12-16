@@ -5,14 +5,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::m3u::parse_m3u;
-use super::model::{Catalog, Channel, EpgEntry, SeriesInfo, SourceSpec, StreamKind};
+use super::model::{Catalog, Channel, EpgEntry, MovieInfo, SeriesInfo, SourceSpec, StreamKind};
 use super::store::{Store, now_ms};
 use super::{net, xtream};
 
 const CACHE_TTL_MS: i64 = 10 * 60 * 1000;
 const EPG_TTL: Duration = Duration::from_secs(5 * 60);
 
-type MemCache = HashMap<(String, StreamKind), (i64, Catalog)>;
+/// Catalogs are shared, not copied: they run to hundreds of MB for big providers.
+type MemCache = HashMap<(String, StreamKind), (i64, Arc<Catalog>)>;
 
 #[derive(Clone)]
 pub struct Catalogs {
@@ -31,7 +32,7 @@ impl Catalogs {
         Catalogs { store, mem: Default::default(), epg: Default::default() }
     }
 
-    fn read_cache(&self, source_id: &str, kind: StreamKind, allow_expired: bool) -> Option<Catalog> {
+    fn read_cache(&self, source_id: &str, kind: StreamKind, allow_expired: bool) -> Option<Arc<Catalog>> {
         let fresh = |ts: i64| allow_expired || now_ms() - ts < CACHE_TTL_MS;
         let key = (source_id.to_string(), kind);
         if let Some((ts, c)) = self.mem.lock().unwrap().get(&key)
@@ -44,6 +45,7 @@ impl Catalogs {
         if !fresh(ts) || !usable(kind, &c) {
             return None;
         }
+        let c = Arc::new(c);
         self.mem.lock().unwrap().insert(key, (ts, c.clone()));
         Some(c)
     }
@@ -66,7 +68,7 @@ impl Catalogs {
         Ok(catalog)
     }
 
-    pub fn load(&self, source_id: &str, kind: StreamKind, force_refresh: bool) -> Result<Catalog, String> {
+    pub fn load(&self, source_id: &str, kind: StreamKind, force_refresh: bool) -> Result<Arc<Catalog>, String> {
         if !force_refresh && let Some(c) = self.read_cache(source_id, kind, false) {
             return Ok(c);
         }
@@ -77,6 +79,7 @@ impl Catalogs {
                 } else {
                     self.store.clear_catalog_cache(source_id, kind);
                 }
+                let catalog = Arc::new(catalog);
                 self.mem.lock().unwrap().insert((source_id.to_string(), kind), (now_ms(), catalog.clone()));
                 Ok(catalog)
             }
@@ -143,6 +146,19 @@ impl Catalogs {
             }
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Where to stream `ch` from: its own URL (M3U), or one built from its Xtream source.
+    pub fn stream_url(&self, ch: &Channel) -> Option<String> {
+        if !ch.url.is_empty() {
+            return Some(ch.url.clone());
+        }
+        xtream::play_url(&self.store.source(&ch.source_id)?, ch)
+    }
+
+    pub fn vod_info(&self, source_id: &str, vod_id: &str) -> Result<MovieInfo, String> {
+        let src = self.store.source(source_id).filter(|s| s.is_xtream()).ok_or("Movie details require an Xtream source")?;
+        xtream::fetch_vod_info(&src, vod_id)
     }
 
     pub fn series_info(&self, source_id: &str, series_id: &str) -> Result<SeriesInfo, String> {
