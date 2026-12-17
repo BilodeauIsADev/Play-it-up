@@ -9,6 +9,8 @@ use slint::{ComponentHandle, GraphicsAPI, RenderingState};
 use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use mpv::Event;
 
@@ -36,6 +38,10 @@ struct Inner {
     second: i64,
     /// mpv plays in its own window; no renderer.
     own_window: bool,
+    /// Coalesces mpv frame-ready callbacks so we post at most one redraw request per frame.
+    redraw_pending: Arc<AtomicBool>,
+    /// True when `mpv_render_context_render` drew a frame in `BeforeRendering`, so `AfterRendering` reports swap.
+    frame_rendered: bool,
 }
 
 #[derive(Clone)]
@@ -51,10 +57,19 @@ impl Player {
         let (weak, inner) = (p.win.clone(), p.inner.clone());
         let res = win.window().set_rendering_notifier(move |state, api| match state {
             RenderingState::BeforeRendering => render(&weak, &inner, api),
+            RenderingState::AfterRendering => {
+                let mut i = inner.borrow_mut();
+                if std::mem::take(&mut i.frame_rendered)
+                    && let Some(r) = &i.renderer
+                {
+                    r.report_swap();
+                }
+            }
             RenderingState::RenderingTeardown => {
                 let mut i = inner.borrow_mut();
                 i.renderer = None;
                 i.texture = None;
+                i.frame_rendered = false;
             }
             _ => {}
         });
@@ -155,10 +170,21 @@ impl Player {
         if let Some(m) = self.mpv() {
             m.command(&["stop"]);
         }
-        self.inner.borrow_mut().pending = None;
+        {
+            let mut i = self.inner.borrow_mut();
+            i.pending = None;
+            i.loaded = false;
+            i.started = false;
+            i.texture = None;
+            i.second = -1;
+        }
         if let Some(w) = self.ui() {
-            w.global::<PlayerUi>().set_active(false);
+            let p = w.global::<PlayerUi>();
+            p.set_video(Default::default());
+            p.set_active(false);
             self.set_fullscreen(false);
+            // Trigger one render pass so `BeforeRendering` deletes the idle GL texture & FBO.
+            w.window().request_redraw();
         }
     }
 
@@ -304,10 +330,12 @@ fn render(weak: &slint::Weak<AppWindow>, inner: &Rc<RefCell<Inner>>, api: &Graph
     let Some(w) = weak.upgrade() else { return };
     let mut i = inner.borrow_mut();
     let i = &mut *i;
+    i.redraw_pending.store(false, Ordering::Release);
     // Drop a renderer for a replaced mpv, or when mpv has its own window; the GL context is current here.
     if i.renderer.as_ref().is_some_and(|r| i.own_window || !i.mpv.as_ref().is_some_and(|m| r.is_for(m))) {
         i.renderer = None;
         i.texture = None;
+        i.frame_rendered = false;
         w.global::<PlayerUi>().set_video(Default::default());
     }
     if i.own_window {
@@ -316,8 +344,11 @@ fn render(weak: &slint::Weak<AppWindow>, inner: &Rc<RefCell<Inner>>, api: &Graph
     if i.renderer.is_none() && i.error.is_none() {
         let (Some(mpv), GraphicsAPI::NativeOpenGL { get_proc_address }) = (i.mpv.clone(), api) else { return };
         let redraw = weak.clone();
+        let pending = i.redraw_pending.clone();
         match mpv.create_renderer(get_proc_address, move || {
-            let _ = redraw.upgrade_in_event_loop(|w| w.window().request_redraw());
+            if !pending.swap(true, Ordering::AcqRel) {
+                let _ = redraw.upgrade_in_event_loop(|w| w.window().request_redraw());
+            }
         }) {
             Ok(r) => {
                 i.renderer = Some(r);
@@ -336,6 +367,13 @@ fn render(weak: &slint::Weak<AppWindow>, inner: &Rc<RefCell<Inner>>, api: &Graph
     }
     let p = w.global::<PlayerUi>();
     if !p.get_active() {
+        if let Some(r) = i.renderer.as_mut()
+            && r.has_buffers()
+        {
+            p.set_video(Default::default());
+            i.texture = None;
+            r.release_buffers();
+        }
         return;
     }
     // Render at the size the video is shown, so the mini player doesn't upload a full-window frame.
@@ -348,14 +386,14 @@ fn render(weak: &slint::Weak<AppWindow>, inner: &Rc<RefCell<Inner>>, api: &Graph
     };
     let Some(r) = i.renderer.as_mut() else { return };
     // Keep taking frames (mpv waits on us), but show them only once the new file plays.
-    if let Some(t) = r.render(vw, vh)
-        && i.started
-        && i.texture != Some(t)
-    {
-        i.texture = Some(t);
-        // SAFETY: the texture lives until the renderer resizes or drops it, and we replace
-        // the image whenever that happens (the id/size check above).
-        let img = unsafe { slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(t.0, t.1.into()).build() };
-        p.set_video(img);
+    if let Some((tex, sz, rendered)) = r.render(vw, vh) {
+        i.frame_rendered = rendered;
+        if i.started && i.texture != Some((tex, sz)) {
+            i.texture = Some((tex, sz));
+            // SAFETY: the texture lives until the renderer resizes, releases or drops it, and we replace
+            // the image whenever that happens (the id/size check above).
+            let img = unsafe { slint::BorrowedOpenGLTextureBuilder::new_gl_2d_rgba_texture(tex, sz.into()).build() };
+            p.set_video(img);
+        }
     }
 }

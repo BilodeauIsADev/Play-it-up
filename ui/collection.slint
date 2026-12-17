@@ -49,8 +49,10 @@ component Sections inherits VerticalLayout {
 }
 
 export component FavoritesPage inherits Rectangle {
-    out property <bool> scrolled: flick.content-y < -8px;
     private property <int> total: App.fav-live.length + App.fav-vod.length;
+    init => {
+        App.page-scrolled = false;
+    }
     if self.total == 0: Notice {
         title: "No favorites yet";
         text: "Tap the heart on any channel, movie or show to keep it here.";
@@ -60,6 +62,9 @@ export component FavoritesPage inherits Rectangle {
         y: 0;
         visible: root.total > 0;
         content-height: col.preferred-height;
+        changed content-y => {
+            App.page-scrolled = self.content-y < -8px;
+        }
         col := VerticalLayout {
             width: root.width;
             padding-left: Theme.margin;
@@ -95,7 +100,12 @@ export component FavoritesPage inherits Rectangle {
 
 export component SearchPage inherits Rectangle {
     in-out property <bool> active;
-    out property <bool> scrolled: flick.content-y < -8px;
+    init => {
+        App.page-scrolled = false;
+        if (self.active) {
+            input.focus();
+        }
+    }
     changed active => {
         if (self.active) {
             input.focus();
@@ -105,6 +115,9 @@ export component SearchPage inherits Rectangle {
         x: 0;
         y: 0;
         content-height: col.preferred-height;
+        changed content-y => {
+            App.page-scrolled = self.content-y < -8px;
+        }
         col := VerticalLayout {
             width: root.width;
             padding-left: Theme.margin;
@@ -135,7 +148,7 @@ export component SearchPage inherits Rectangle {
                     font-size: 20px;
                     font-weight: 500;
                     single-line: true;
-                    text: App.query;
+                    text <=> App.query;
                     accessible-label: "Search";
                     edited => {
                         App.search(self.text);

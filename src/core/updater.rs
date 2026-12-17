@@ -126,7 +126,7 @@ pub fn download(asset_url: &str, asset_name: &str, progress: &mut dyn FnMut(u64,
     // Only the file name: the asset name comes from the network.
     let name = Path::new(asset_name).file_name().ok_or("Bad asset name")?;
     let dest = dir.join(name);
-    net::download_to(asset_url, &dest, progress)?;
+    net::download_to(asset_url, &dest, u64::MAX, progress)?;
     Ok(dest)
 }
 

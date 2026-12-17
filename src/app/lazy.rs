@@ -6,16 +6,21 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-const QUEUE_CAP: usize = 400;
+/// Keep only ~1.5 screens of queued requests so fast scrolling never downloads hundreds of off-screen cards.
+const QUEUE_CAP: usize = 48;
 /// A failed load (network hiccup, overloaded host) is retried after this long.
 const RETRY_AFTER: Duration = Duration::from_secs(120);
 
 struct Jobs<I> {
-    q: Mutex<VecDeque<(String, I)>>,
+    q: Mutex<VecDeque<(u64, String, I)>>,
     cv: Condvar,
+    epoch: AtomicU64,
+    in_flight: AtomicUsize,
+    closed: AtomicBool,
 }
 
 struct St<T> {
@@ -28,12 +33,20 @@ struct St<T> {
 pub struct Lazy<T, I, R> {
     st: RefCell<St<T>>,
     jobs: Arc<Jobs<I>>,
-    rx: mpsc::Receiver<(String, Option<R>)>,
+    rx: mpsc::Receiver<(u64, String, Option<R>)>,
     convert: Box<dyn Fn(R) -> T>,
     on_ready: Box<dyn Fn()>,
     timer: slint::Timer,
     cap: usize,
     me: Weak<Self>,
+}
+
+impl<T, I, R> Drop for Lazy<T, I, R> {
+    fn drop(&mut self) {
+        self.jobs.closed.store(true, Ordering::Release);
+        self.jobs.q.lock().unwrap().clear();
+        self.jobs.cv.notify_all();
+    }
 }
 
 impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T, I, R> {
@@ -46,7 +59,13 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
         convert: impl Fn(R) -> T + 'static,
         on_ready: impl Fn() + 'static,
     ) -> Rc<Self> {
-        let jobs = Arc::new(Jobs { q: Mutex::default(), cv: Condvar::new() });
+        let jobs = Arc::new(Jobs {
+            q: Mutex::default(),
+            cv: Condvar::new(),
+            epoch: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
+        });
         let (tx, rx) = mpsc::channel();
         let fetch = Arc::new(fetch);
         for i in 0..threads {
@@ -55,17 +74,24 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
                 .name(format!("lazy-{i}"))
                 .spawn(move || {
                     loop {
-                        let (key, input) = {
+                        let (epoch, key, input) = {
                             let mut q = jobs.q.lock().unwrap();
                             loop {
+                                if jobs.closed.load(Ordering::Acquire) {
+                                    return;
+                                }
                                 // Newest first: whatever was scrolled to last is on screen now.
                                 if let Some(job) = q.pop_back() {
+                                    jobs.in_flight.fetch_add(1, Ordering::AcqRel);
                                     break job;
                                 }
                                 q = jobs.cv.wait(q).unwrap();
                             }
                         };
-                        if tx.send((key, fetch(input))).is_err() {
+                        let res = if jobs.epoch.load(Ordering::Acquire) == epoch { fetch(input) } else { None };
+                        let sent = tx.send((epoch, key, res)).is_ok();
+                        jobs.in_flight.fetch_sub(1, Ordering::AcqRel);
+                        if !sent {
                             return;
                         }
                     }
@@ -82,6 +108,17 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
             cap,
             me: me.clone(),
         })
+    }
+
+    fn ensure_timer(&self) {
+        if !self.timer.running() {
+            let me = self.me.clone();
+            self.timer.start(slint::TimerMode::Repeated, Duration::from_millis(60), move || {
+                if let Some(me) = me.upgrade() {
+                    me.drain();
+                }
+            });
+        }
     }
 
     /// The cached value, or `None` after queueing `input()` for loading.
@@ -101,44 +138,49 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
             return None;
         }
         let Some(input) = input() else { return Some(T::default()) };
+        let epoch = self.jobs.epoch.load(Ordering::Acquire);
         st.pending.insert(key.to_string());
         let mut q = self.jobs.q.lock().unwrap();
-        q.push_back((key.to_string(), input));
+        q.push_back((epoch, key.to_string(), input));
         if q.len() > QUEUE_CAP {
             // The oldest requests are for rows long scrolled past; they re-ask if shown again.
-            if let Some((old, _)) = q.pop_front() {
+            if let Some((_, old, _)) = q.pop_front() {
                 st.pending.remove(&old);
             }
         }
         self.jobs.cv.notify_one();
         drop(q);
-        if !self.timer.running() {
-            let me = self.me.clone();
-            self.timer.start(slint::TimerMode::Repeated, Duration::from_millis(60), move || {
-                if let Some(me) = me.upgrade() {
-                    me.drain();
-                }
-            });
-        }
+        drop(st);
+        self.ensure_timer();
         None
     }
 
     /// Forget everything (e.g. EPG gone stale); visible items re-ask on the next epoch.
     pub fn clear(&self) {
+        self.jobs.epoch.fetch_add(1, Ordering::AcqRel);
         let mut st = self.st.borrow_mut();
         st.cache.clear();
+        st.cache.shrink_to(0);
         st.pending.clear();
         st.failed.clear();
         self.jobs.q.lock().unwrap().clear();
+        while self.rx.try_recv().is_ok() {}
+        let has_in_flight = self.jobs.in_flight.load(Ordering::Acquire) > 0;
+        drop(st);
+        if has_in_flight {
+            // Keep draining until workers finish dropping stale results so nothing sits in `rx`.
+            self.ensure_timer();
+        }
     }
 
     fn drain(&self) {
         let mut got = false;
+        let epoch = self.jobs.epoch.load(Ordering::Acquire);
         {
             let mut st = self.st.borrow_mut();
-            while let Ok((key, r)) = self.rx.try_recv() {
-                // Results for keys cleared meanwhile are stale; drop them.
-                if st.pending.remove(&key) {
+            while let Ok((g, key, r)) = self.rx.try_recv() {
+                // Results for keys cleared meanwhile are stale; drop them immediately.
+                if g == epoch && st.pending.remove(&key) {
                     if r.is_none() {
                         st.failed.insert(key.clone(), Instant::now());
                     }
@@ -157,7 +199,9 @@ impl<T: Clone + Default + 'static, I: Send + 'static, R: Send + 'static> Lazy<T,
                     st.failed.remove(&k);
                 }
             }
-            if st.pending.is_empty() {
+            if st.pending.is_empty() && self.jobs.in_flight.load(Ordering::Acquire) == 0 {
+                // One final check after in_flight hit 0 so no last-microsecond result stays buffered.
+                while self.rx.try_recv().is_ok() {}
                 self.timer.stop();
             }
         }

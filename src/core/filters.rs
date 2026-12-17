@@ -1,10 +1,10 @@
 //! Country / language content filter over provider category names
 //! ("US | Sports", "EN ◉ Anime", …).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use super::model::{Catalog, Category, Channel};
+use super::model::{Catalog, Category};
 
 pub struct FilterOption {
     pub code: &'static str,
@@ -143,6 +143,8 @@ fn matches_option(text: &str, segs: &[&str], option: &FilterOption, language: bo
     })
 }
 
+const DETECT_CACHE_CAP: usize = 4096;
+
 fn detect(group: &str, options: &'static [FilterOption], cache: &DetectCache, language: bool) -> Vec<&'static str> {
     if group.trim().is_empty() {
         return Vec::new();
@@ -157,7 +159,11 @@ fn detect(group: &str, options: &'static [FilterOption], cache: &DetectCache, la
         .filter(|o| matches_option(&text, &segs, o, language))
         .map(|o| o.code)
         .collect();
-    cache.lock().unwrap().insert(group.to_string(), found.clone());
+    let mut map = cache.lock().unwrap();
+    if map.len() >= DETECT_CACHE_CAP {
+        map.clear();
+    }
+    map.insert(group.to_string(), found.clone());
     found
 }
 
@@ -182,40 +188,37 @@ pub fn group_matches(group: Option<&str>, countries: &[String], languages: &[Str
     country_hit || language_hit
 }
 
-/// The filtered catalog, or None when no filter is set. Categories keep only those
-/// with visible channels, recounted.
-pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: &[String]) -> Option<Catalog> {
+/// Zero-copy filtered view over a `Catalog`: stores only matching entry indices and
+/// surviving categories, never cloning channel strings.
+#[derive(Clone, Debug, Default)]
+pub struct FilteredCatalog {
+    pub indices: Vec<u32>,
+    pub categories: Vec<Category>,
+}
+
+/// The matching entry indices and recounted categories, or None when no filter is set.
+pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: &[String]) -> Option<FilteredCatalog> {
     if countries.is_empty() && languages.is_empty() {
         return None;
     }
-    let mut by_group: HashMap<Option<&str>, bool> = HashMap::new();
-    let channels: Vec<Channel> = catalog
-        .channels
+    let cat_ok: Vec<bool> = catalog
+        .categories
         .iter()
-        .filter(|c| *by_group.entry(c.group.as_deref()).or_insert_with(|| group_matches(c.group.as_deref(), countries, languages)))
-        .cloned()
+        .map(|c| group_matches(Some(c.name.as_str()), countries, languages))
         .collect();
 
-    // A channel counts toward a category when groupId == id, group == name or group == id.
-    let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, cat) in catalog.categories.iter().enumerate() {
-        by_id.entry(&cat.id).or_default().push(i);
-        by_name.entry(&cat.name).or_default().push(i);
-    }
+    let mut indices = Vec::new();
     let mut counts = vec![0usize; catalog.categories.len()];
-    for ch in &channels {
-        let mut hit = HashSet::new();
-        let lookups = [(&by_id, ch.group_id.as_deref()), (&by_name, ch.group.as_deref()), (&by_id, ch.group.as_deref())];
-        for (index, key) in lookups {
-            if let Some(list) = key.and_then(|k| index.get(k)) {
-                hit.extend(list.iter().copied());
-            }
-        }
-        for i in hit {
-            counts[i] += 1;
+    for entry in catalog.iter() {
+        if let Some(ci) = entry.cat_idx()
+            && cat_ok[ci]
+        {
+            indices.push(entry.index() as u32);
+            counts[ci] += 1;
         }
     }
+    indices.shrink_to_fit();
+
     let categories: Vec<Category> = catalog
         .categories
         .iter()
@@ -223,13 +226,42 @@ pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: 
         .filter(|(_, n)| *n > 0)
         .map(|(c, count)| Category { count, ..c.clone() })
         .collect();
-    Some(Catalog { channels, categories })
+    Some(FilteredCatalog { indices, categories })
+}
+
+/// Case-insensitive substring match without allocating for ASCII needles (`needle_lower` must be lowercased).
+#[inline]
+pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        let first = nb[0];
+        let first_upper = first.to_ascii_uppercase();
+        let last_start = hb.len() - nb.len();
+        let mut i = 0;
+        while i <= last_start {
+            let b = hb[i];
+            if (b == first || b == first_upper) && hb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::model::StreamKind;
+    use crate::core::model::{Channel, StreamKind};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
@@ -248,6 +280,9 @@ mod tests {
         assert_eq!(detect_languages("ENGLISH - Movies"), ["EN"]);
         assert_eq!(detect_countries("ESPAÑA: Deportes"), Vec::<&str>::new());
         assert_eq!(detect_countries("ESPAÑA | Deportes"), ["ES"]);
+        assert!(contains_ignore_case("EN - The Batman (2022)", "batman"));
+        assert!(!contains_ignore_case("EN - The Batman (2022)", "superman"));
+        assert!(contains_ignore_case("Café Müller", "müller"));
     }
 
     #[test]
@@ -271,12 +306,13 @@ mod tests {
             container_extension: None,
         };
         let cat = |id: &str, name: &str| Category { id: id.into(), name: name.into(), count: 9 };
-        let catalog = Catalog {
-            channels: vec![ch("a", "1", "US | News"), ch("b", "1", "US | News"), ch("c", "2", "DE | News")],
-            categories: vec![cat("1", "US | News"), cat("2", "DE | News")],
-        };
+        let catalog = Catalog::from_channels(
+            "s",
+            vec![ch("a", "1", "US | News"), ch("b", "1", "US | News"), ch("c", "2", "DE | News")],
+            vec![cat("1", "US | News"), cat("2", "DE | News")],
+        );
         let out = apply_content_filter(&catalog, &s(&["US"]), &[]).unwrap();
-        assert_eq!(out.channels.len(), 2);
+        assert_eq!(out.indices.len(), 2);
         assert_eq!(out.categories, [Category { id: "1".into(), name: "US | News".into(), count: 2 }]);
         assert!(apply_content_filter(&catalog, &[], &[]).is_none());
     }

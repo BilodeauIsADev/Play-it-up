@@ -3,13 +3,14 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
+use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::model::{Catalog, Channel, Hwdec, Progress, Settings, Source, SourceInput, SourceSpec, StreamKind};
+use super::model::{Catalog, Category, Channel, Hwdec, Progress, Settings, Source, SourceInput, SourceSpec, StreamKind};
 use super::url::{normalize_server_url, normalize_url};
 
 const KEYRING_SERVICE: &str = "play-it-up";
@@ -41,10 +42,18 @@ struct Inner {
     in_keyring: HashSet<String>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct CacheFile {
+#[derive(Deserialize)]
+struct LegacyCatalog {
+    #[serde(default)]
+    channels: Vec<Channel>,
+    #[serde(default)]
+    categories: Vec<Category>,
+}
+
+#[derive(Deserialize)]
+struct LegacyCacheFile {
     ts: i64,
-    catalog: Catalog,
+    catalog: LegacyCatalog,
 }
 
 #[derive(Clone)]
@@ -169,22 +178,25 @@ impl Store {
         store
     }
 
-    /// Old catalog caches held Xtream stream URLs with the password: rewrite them without.
+    /// Old catalog caches held Xtream stream URLs with the password (or huge v2 JSON):
+    /// convert pre-0.4.1 caches into compact scrubbed binary caches and remove old JSON files.
     fn migrate_caches(&self, xtream: &HashSet<String>) {
         for id in self.sources().iter().map(|s| s.id.clone()) {
             for kind in KINDS {
                 let old = self.cache_dir.join(format!("{id}_{}.json", kind.as_str()));
-                let Ok(bytes) = std::fs::read(&old) else { continue };
-                if let Ok(mut f) = serde_json::from_slice::<CacheFile>(&bytes) {
-                    drop(bytes);
-                    if xtream.contains(&id) {
-                        f.catalog.channels.iter_mut().for_each(|c| c.url.clear());
+                if let Ok(file) = std::fs::File::open(&old) {
+                    let reader = BufReader::with_capacity(64 * 1024, file);
+                    if let Ok(mut f) = serde_json::from_reader::<_, LegacyCacheFile>(reader) {
+                        if xtream.contains(&id) {
+                            f.catalog.channels.iter_mut().for_each(|c| c.url.clear());
+                        }
+                        let cat = Catalog::from_channels(&id, f.catalog.channels, f.catalog.categories);
+                        self.write_catalog_cache_at(&id, kind, f.ts, &cat);
                     }
-                    if let Ok(b) = serde_json::to_vec(&f) {
-                        let _ = write_atomic(&self.cache_path(&id, kind), &b);
-                    }
+                    let _ = std::fs::remove_file(&old);
                 }
-                let _ = std::fs::remove_file(&old);
+                let old_v2 = self.cache_dir.join(format!("{id}_{}.v2.json", kind.as_str()));
+                let _ = std::fs::remove_file(&old_v2);
             }
         }
     }
@@ -202,13 +214,22 @@ impl Store {
                 pw.clear();
             }
         }
-        let out = serde_json::json!({
-            "sources": sources,
-            "favorites": inner.state.favorites,
-            "settings": inner.state.settings,
-            "recent": inner.state.recent,
-            "progress": inner.state.progress,
-        });
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SaveState<'a> {
+            sources: &'a [Source],
+            favorites: &'a [String],
+            settings: &'a Settings,
+            recent: &'a [Channel],
+            progress: &'a HashMap<String, Progress>,
+        }
+        let out = SaveState {
+            sources: &sources,
+            favorites: &inner.state.favorites,
+            settings: &inner.state.settings,
+            recent: &inner.state.recent,
+            progress: &inner.state.progress,
+        };
         let bytes = serde_json::to_vec_pretty(&out).unwrap_or_default();
         if let Err(e) = write_atomic(&self.data_dir.join("state.json"), &bytes) {
             eprintln!("{e}");
@@ -409,24 +430,32 @@ impl Store {
     // ---------- Catalog caches ----------
 
     fn cache_path(&self, source_id: &str, kind: StreamKind) -> PathBuf {
-        self.cache_dir.join(format!("{source_id}_{}.v2.json", kind.as_str()))
+        self.cache_dir.join(format!("{source_id}_{}.v3.bin", kind.as_str()))
     }
 
     pub fn read_catalog_cache(&self, source_id: &str, kind: StreamKind) -> Option<(i64, Catalog)> {
-        let bytes = std::fs::read(self.cache_path(source_id, kind)).ok()?;
-        let f: CacheFile = serde_json::from_slice(&bytes).ok()?;
-        Some((f.ts, f.catalog))
+        let file = std::fs::File::open(self.cache_path(source_id, kind)).ok()?;
+        let reader = BufReader::with_capacity(64 * 1024, file);
+        Catalog::read_binary(reader)
     }
 
     pub fn write_catalog_cache(&self, source_id: &str, kind: StreamKind, catalog: &Catalog) {
-        #[derive(Serialize)]
-        struct Out<'a> {
-            ts: i64,
-            catalog: &'a Catalog,
-        }
-        let res = serde_json::to_vec(&Out { ts: now_ms(), catalog })
-            .map_err(|e| e.to_string())
-            .and_then(|b| write_atomic(&self.cache_path(source_id, kind), &b));
+        self.write_catalog_cache_at(source_id, kind, now_ms(), catalog);
+    }
+
+    fn write_catalog_cache_at(&self, source_id: &str, kind: StreamKind, ts: i64, catalog: &Catalog) {
+        let path = self.cache_path(source_id, kind);
+        let res = (|| -> Result<(), String> {
+            let dir = path.parent().ok_or("Bad path")?;
+            std::fs::create_dir_all(dir).map_err(|e| format!("Can't create {}: {e}", dir.display()))?;
+            let tmp = path.with_extension("bin.tmp");
+            {
+                let file = std::fs::File::create(&tmp).map_err(|e| format!("Can't save {}: {e}", path.display()))?;
+                let mut w = BufWriter::with_capacity(64 * 1024, file);
+                catalog.write_binary(ts, &mut w).and_then(|()| w.flush()).map_err(|e| format!("Can't save {}: {e}", path.display()))?;
+            }
+            std::fs::rename(&tmp, &path).map_err(|e| format!("Can't save {}: {e}", path.display()))
+        })();
         if let Err(e) = res {
             eprintln!("catalog cache: {e}");
         }
@@ -434,6 +463,7 @@ impl Store {
 
     pub fn clear_catalog_cache(&self, source_id: &str, kind: StreamKind) {
         let _ = std::fs::remove_file(self.cache_path(source_id, kind));
+        let _ = std::fs::remove_file(self.cache_dir.join(format!("{source_id}_{}.v2.json", kind.as_str())));
     }
 
     pub fn clear_source_caches(&self, source_id: &str) {
@@ -514,7 +544,7 @@ mod tests {
         assert!(store.toggle_favorite("b"));
         assert!(!store.toggle_favorite("a"));
         store.set_settings(Settings { default_volume: 33, ..Settings::default() });
-        let catalog = Catalog { channels: vec![], categories: vec![Category { id: "1".into(), name: "N".into(), count: 0 }] };
+        let catalog = Catalog::from_channels(&src.id, vec![], vec![Category { id: "1".into(), name: "N".into(), count: 0 }]);
         store.write_catalog_cache(&src.id, StreamKind::Live, &catalog);
 
         let again = Store::open_at(dir.join("data"), dir.join("cache"), false);
@@ -561,9 +591,11 @@ mod tests {
         let store = Store::open_at(&data, dir.join("cache"), false);
         assert_eq!(store.recent()[0].url, "");
         let (ts, cat) = store.read_catalog_cache("src_a", StreamKind::Live).unwrap();
-        assert_eq!((ts, cat.channels[0].url.as_str()), (5, ""));
+        assert_eq!((ts, cat.get(0).unwrap().url()), (5, ""));
         assert!(!dir.join("cache/src_a_live.json").exists());
-        let on_disk = std::fs::read_to_string(dir.join("cache/src_a_live.v2.json")).unwrap() + &std::fs::read_to_string(data.join("state.json")).unwrap();
+        let mut bin = std::fs::read(dir.join("cache/src_a_live.v3.bin")).unwrap();
+        bin.extend_from_slice(&std::fs::read(data.join("state.json")).unwrap());
+        let on_disk = String::from_utf8_lossy(&bin);
         assert!(!on_disk.contains("/live/u/secret"));
         let _ = std::fs::remove_dir_all(dir);
     }

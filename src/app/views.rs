@@ -1,6 +1,6 @@
 //! Turning core data into the structs the Slint UI shows.
 
-use crate::core::model::{Catalog, Channel, EpgEntry, SeriesInfo, StreamKind};
+use crate::core::model::{Catalog, Channel, EntryRef, EpgEntry, SeriesInfo, StreamKind, format_rating_x10};
 use crate::{Hero, Item, NowInfo, Program};
 use chrono::{Local, TimeZone};
 use slint::{Color, Model, ModelRc, ModelTracker, VecModel};
@@ -12,18 +12,26 @@ pub fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
 
 /// A list page's rows, made into cards only when the UI shows them: a provider can have
 /// 180,000 movies, and a card struct for each would cost tens of MB.
+/// `idx: None` means all entries `0..cat.len()` directly (zero index vector allocation!).
 pub struct Rows {
     pub cat: Arc<Catalog>,
-    pub idx: Vec<u32>,
+    pub idx: Option<Arc<Vec<u32>>>,
 }
 
 impl Model for Rows {
     type Data = Item;
     fn row_count(&self) -> usize {
-        self.idx.len()
+        match &self.idx {
+            Some(v) => v.len(),
+            None => self.cat.len(),
+        }
     }
     fn row_data(&self, row: usize) -> Option<Item> {
-        self.cat.channels.get(*self.idx.get(row)? as usize).map(item)
+        let i = match &self.idx {
+            Some(v) => *v.get(row)? as usize,
+            None => row,
+        };
+        self.cat.get(i).map(item_entry)
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
         &()
@@ -137,6 +145,81 @@ pub fn kind_of(ch: &Channel) -> i32 {
     }
 }
 
+pub fn kind_of_entry(e: EntryRef<'_>) -> i32 {
+    match e.kind() {
+        StreamKind::Live => 0,
+        StreamKind::Movie => 1,
+        StreamKind::Series if e.is_show() => 2,
+        StreamKind::Series => 3,
+    }
+}
+
+pub fn item_entry(e: EntryRef<'_>) -> Item {
+    let kind = kind_of_entry(e);
+    let fallback = match kind {
+        0 => "Live",
+        1 => "Movie",
+        2 => "TV Show",
+        _ => "Episode",
+    };
+    let live = e.kind() == StreamKind::Live;
+    let sub_owned: Option<String> = match e.kind() {
+        StreamKind::Live => None,
+        _ if kind == 3 => e.group().map(|g| clean_title(g, false)),
+        _ => e.year().map(|y| y.to_string()),
+    };
+    let sub = sub_owned
+        .as_deref()
+        .or_else(|| if kind != 3 { e.group() } else { None })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback);
+    let title = if kind == 3 { e.name().to_string() } else { clean_title(e.name(), live) };
+    Item {
+        id: e.id_string().into(),
+        mono: monogram(&title).into(),
+        title: title.into(),
+        sub: sub.into(),
+        art: e.logo().unwrap_or_default().trim().into(),
+        tint: tint(e.name()),
+        kind,
+        rating: e.rating_x10().map(format_rating_x10).unwrap_or_default().into(),
+        num: e.number().map(|n| n.to_string()).unwrap_or_default().into(),
+        progress: 0.0,
+    }
+}
+
+pub fn hero_entry(e: EntryRef<'_>) -> Hero {
+    let kind = kind_of_entry(e);
+    let mut meta: Vec<String> = Vec::new();
+    if let Some(y) = e.year() {
+        meta.push(y.to_string());
+    }
+    if let Some(g) = e.group().filter(|g| !g.trim().is_empty()) {
+        meta.push(g.to_string());
+    }
+    if let Some(r) = e.rating_x10() {
+        meta.push(format!("★ {}", format_rating_x10(r)));
+    }
+    Hero {
+        show: true,
+        item: item_entry(e),
+        eyebrow: match kind {
+            0 => "ON NOW",
+            1 => "FEATURED MOVIE",
+            _ => "FEATURED SERIES",
+        }
+        .into(),
+        meta: meta.join("  ·  ").into(),
+        plot: e.plot().unwrap_or_default().trim().into(),
+        cta: match kind {
+            0 => "Watch Live",
+            2 => "View Episodes",
+            _ => "Watch Now",
+        }
+        .into(),
+    }
+}
+
 pub fn item(ch: &Channel) -> Item {
     let fallback = match kind_of(ch) {
         0 => "Live",
@@ -164,35 +247,6 @@ pub fn item(ch: &Channel) -> Item {
         rating: rating(&ch.rating).into(),
         num: ch.number.map(|n| n.to_string()).unwrap_or_default().into(),
         progress: 0.0,
-    }
-}
-
-pub fn hero(ch: &Channel) -> Hero {
-    let kind = kind_of(ch);
-    let mut meta: Vec<String> = Vec::new();
-    meta.extend(year(&ch.release_date));
-    meta.extend(ch.group.clone().filter(|g| !g.trim().is_empty()));
-    let r = rating(&ch.rating);
-    if !r.is_empty() {
-        meta.push(format!("★ {r}"));
-    }
-    Hero {
-        show: true,
-        item: item(ch),
-        eyebrow: match kind {
-            0 => "ON NOW",
-            1 => "FEATURED MOVIE",
-            _ => "FEATURED SERIES",
-        }
-        .into(),
-        meta: meta.join("  ·  ").into(),
-        plot: ch.plot.as_deref().unwrap_or_default().trim().into(),
-        cta: match kind {
-            0 => "Watch Live",
-            2 => "View Episodes",
-            _ => "Watch Now",
-        }
-        .into(),
     }
 }
 

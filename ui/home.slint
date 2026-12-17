@@ -113,9 +113,10 @@ component RailView inherits VerticalLayout {
 }
 
 export component HomePage inherits Rectangle {
-    // Scrolled under the top bar, which then gets a solid backdrop.
-    out property <bool> scrolled: flick.content-y < -8px;
     private property <length> hero-h: max(520px, min(680px, self.height * 0.76));
+    init => {
+        App.page-scrolled = false;
+    }
     if App.ready && !App.has-sources: Rectangle {
         Backdrop {
             item: { title: "", tint: #1b1648 };
@@ -144,6 +145,9 @@ export component HomePage inherits Rectangle {
         y: 0;
         visible: App.has-sources;
         content-height: col.preferred-height;
+        changed content-y => {
+            App.page-scrolled = self.content-y < -8px;
+        }
         col := VerticalLayout {
             width: root.width;
             padding-bottom: 64px;

@@ -84,7 +84,7 @@ export component PlayerPage inherits Rectangle {
     private property <int> idle;
     private property <int> menu;
     private property <bool> strip-open;
-    private property <NowInfo> now: App.now-on(Player.item.id, App.epg-epoch, App.clock);
+    private property <NowInfo> now: Player.live ? App.now-on(Player.item.id, App.epg-epoch, App.clock) : { progress: -1 };
     private property <bool> chrome: self.idle < 3 || top-ta.has-hover || bottom-ta.has-hover || Player.paused || Player.buffering || Player.error != "" || self.menu != 0 || self.strip-open;
     // Room for the caption buttons when the app draws its own title bar.
     private property <bool> caption: Win.custom && !Player.fullscreen;
@@ -125,7 +125,7 @@ export component PlayerPage inherits Rectangle {
 
     Timer {
         interval: 1s;
-        running: Player.active && !Player.mini;
+        running: Player.active && !Player.mini && root.idle < 3;
         triggered => {
             root.idle += 1;
         }
@@ -565,7 +565,7 @@ export component PlayerPage inherits Rectangle {
 
 export component MiniPlayer inherits Rectangle {
     private property <bool> hover: video-ta.has-hover;
-    private property <NowInfo> now: App.now-on(Player.item.id, App.epg-epoch, App.clock);
+    private property <NowInfo> now: Player.live ? App.now-on(Player.item.id, App.epg-epoch, App.clock) : { progress: -1 };
     width: 380px;
     height: self.width * 9 / 16 + 68px;
     border-radius: 14px;

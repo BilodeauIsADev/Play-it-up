@@ -1,6 +1,6 @@
-//! Catalog loading with memory + disk caches (port of loadChannelsForSource).
+//! Catalog loading with bounded memory + compact disk caches.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,8 +11,9 @@ use super::{net, xtream};
 
 const CACHE_TTL_MS: i64 = 10 * 60 * 1000;
 const EPG_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_EPG_ENTRIES: usize = 400;
 
-/// Catalogs are shared, not copied: they run to hundreds of MB for big providers.
+/// Catalogs are shared, not copied; only the active source is retained in RAM.
 type MemCache = HashMap<(String, StreamKind), (i64, Arc<Catalog>)>;
 
 #[derive(Clone)]
@@ -24,12 +25,19 @@ pub struct Catalogs {
 
 /// An empty VOD list is almost always a failed fetch, so it isn't kept.
 fn usable(kind: StreamKind, c: &Catalog) -> bool {
-    kind == StreamKind::Live || !c.channels.is_empty()
+    kind == StreamKind::Live || !c.is_empty()
 }
 
 impl Catalogs {
     pub fn new(store: Store) -> Catalogs {
         Catalogs { store, mem: Default::default(), epg: Default::default() }
+    }
+
+    fn insert_mem(&self, source_id: &str, kind: StreamKind, ts: i64, c: Arc<Catalog>) {
+        let mut mem = self.mem.lock().unwrap();
+        // Keep only the active source in RAM so switching sources never retains old catalogs.
+        mem.retain(|(id, _), _| id == source_id);
+        mem.insert((source_id.to_string(), kind), (ts, c));
     }
 
     fn read_cache(&self, source_id: &str, kind: StreamKind, allow_expired: bool) -> Option<Arc<Catalog>> {
@@ -46,13 +54,13 @@ impl Catalogs {
             return None;
         }
         let c = Arc::new(c);
-        self.mem.lock().unwrap().insert(key, (ts, c.clone()));
+        self.insert_mem(source_id, kind, ts, c.clone());
         Some(c)
     }
 
     fn fetch(&self, source_id: &str, kind: StreamKind) -> Result<Catalog, String> {
         let src = self.store.source(source_id).ok_or("Source not found")?;
-        let mut catalog = match (&src.spec, kind) {
+        let catalog = match (&src.spec, kind) {
             (SourceSpec::Xtream { .. }, StreamKind::Live) => xtream::fetch_live(&src)?,
             (SourceSpec::Xtream { .. }, StreamKind::Movie) => xtream::fetch_vod(&src)?,
             (SourceSpec::Xtream { .. }, StreamKind::Series) => xtream::fetch_series(&src)?,
@@ -63,14 +71,17 @@ impl Catalogs {
                 parse_m3u(&String::from_utf8_lossy(&bytes), source_id)
             }
         };
-        let mut seen = HashSet::new();
-        catalog.channels.retain(|c| seen.insert(c.id.clone()));
         Ok(catalog)
     }
 
     pub fn load(&self, source_id: &str, kind: StreamKind, force_refresh: bool) -> Result<Arc<Catalog>, String> {
         if !force_refresh && let Some(c) = self.read_cache(source_id, kind, false) {
             return Ok(c);
+        }
+        if force_refresh {
+            // Release any prior in-memory reference before allocating the fresh catalog;
+            // disk cache remains as fallback if the network fetch fails.
+            self.mem.lock().unwrap().remove(&(source_id.to_string(), kind));
         }
         match self.fetch(source_id, kind) {
             Ok(catalog) => {
@@ -80,7 +91,7 @@ impl Catalogs {
                     self.store.clear_catalog_cache(source_id, kind);
                 }
                 let catalog = Arc::new(catalog);
-                self.mem.lock().unwrap().insert((source_id.to_string(), kind), (now_ms(), catalog.clone()));
+                self.insert_mem(source_id, kind, now_ms(), catalog.clone());
                 Ok(catalog)
             }
             Err(e) => match self.read_cache(source_id, kind, true) {
@@ -93,15 +104,14 @@ impl Catalogs {
         }
     }
 
-    /// Force-refreshes live, movies and series in parallel; errors joined with "; ".
+    /// Force-refreshes live, movies and series sequentially to keep peak RAM low; errors joined with "; ".
     pub fn refresh_all(&self, source_id: &str) -> Result<(), String> {
-        let errors: Vec<String> = std::thread::scope(|s| {
-            [StreamKind::Live, StreamKind::Movie, StreamKind::Series]
-                .map(|kind| s.spawn(move || self.load(source_id, kind, true)))
-                .into_iter()
-                .filter_map(|h| h.join().unwrap_or_else(|_| Err("Refresh crashed".into())).err())
-                .collect()
-        });
+        let mut errors = Vec::new();
+        for kind in [StreamKind::Live, StreamKind::Movie, StreamKind::Series] {
+            if let Err(e) = self.load(source_id, kind, true) {
+                errors.push(e);
+            }
+        }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
 
@@ -110,6 +120,13 @@ impl Catalogs {
         self.mem.lock().unwrap().retain(|(id, _), _| id != source_id);
         let prefix = format!("{source_id}:");
         self.epg.lock().unwrap().retain(|id, _| !id.starts_with(&prefix));
+    }
+
+    /// Drops all cached EPG entries (called on periodic EPG refresh and source switch).
+    pub fn clear_epg(&self) {
+        let mut epg = self.epg.lock().unwrap();
+        epg.clear();
+        epg.shrink_to(0);
     }
 
     pub fn test_source(&self, source_id: &str) -> Result<String, String> {
@@ -141,7 +158,7 @@ impl Catalogs {
         };
         match xtream::short_epg(&src, &channel.provider_id, limit) {
             Ok(list) => {
-                self.epg.lock().unwrap().insert(channel.id.clone(), (Instant::now(), list.clone()));
+                insert_epg(&mut self.epg.lock().unwrap(), channel.id.clone(), list.clone());
                 list
             }
             Err(_) => Vec::new(),
@@ -168,5 +185,37 @@ impl Catalogs {
             .filter(|s| s.is_xtream())
             .ok_or("Series info requires an Xtream source")?;
         xtream::fetch_series_info(&src, series_id)
+    }
+}
+
+fn insert_epg(map: &mut HashMap<String, (Instant, Vec<EpgEntry>)>, id: String, list: Vec<EpgEntry>) {
+    if map.len() >= MAX_EPG_ENTRIES {
+        map.retain(|_, (at, _)| at.elapsed() < EPG_TTL);
+        if map.len() >= MAX_EPG_ENTRIES {
+            let mut by_age: Vec<(Instant, String)> = map.iter().map(|(k, (at, _))| (*at, k.clone())).collect();
+            by_age.sort_unstable_by_key(|(at, _)| *at);
+            let drop_n = map.len() - MAX_EPG_ENTRIES * 3 / 4;
+            for (_, k) in by_age.into_iter().take(drop_n) {
+                map.remove(&k);
+            }
+        }
+    }
+    map.insert(id, (Instant::now(), list));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn epg_cache_stays_bounded() {
+        let mut map = HashMap::new();
+        for i in 0..(MAX_EPG_ENTRIES + 150) {
+            insert_epg(&mut map, format!("s:{i}"), Vec::new());
+            assert!(map.len() <= MAX_EPG_ENTRIES);
+        }
+        assert!(map.len() <= MAX_EPG_ENTRIES);
+        // Most recent entries survive eviction.
+        assert!(map.contains_key(&format!("s:{}", MAX_EPG_ENTRIES + 149)));
     }
 }

@@ -1,12 +1,12 @@
 //! Blocking HTTP helpers on one shared agent. Errors never contain the URL
 //! (Xtream URLs carry the password).
 
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::Path;
 use std::sync::LazyLock;
 use std::time::Duration;
 
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, DeserializeSeed};
 use ureq::Agent;
 
 const UA: &str = "VLC/3.0.20 LibVLC/3.0.20";
@@ -39,18 +39,26 @@ fn get_bytes(url: &str, user_agent: Option<&str>) -> Result<Vec<u8>, ureq::Error
     req.call()?.body_mut().with_config().limit(u64::MAX).read_to_vec()
 }
 
-/// GET + JSON decode, 3 attempts; retries network/parse errors, 429 and 5xx.
-pub fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+/// Stream GET + JSON decode through a `DeserializeSeed`, 3 attempts; avoids buffering
+/// 100 MB+ raw catalog JSON bodies in memory before parsing.
+pub fn get_json_seed<S, T>(url: &str, mut make_seed: impl FnMut() -> S) -> Result<T, String>
+where
+    S: for<'de> DeserializeSeed<'de, Value = T>,
+{
     let mut last = String::new();
     for attempt in 0..3u64 {
-        let retry = match get_bytes(url, None) {
-            Ok(bytes) => match serde_json::from_slice(&bytes) {
-                Ok(v) => return Ok(v),
-                Err(e) => {
-                    last = format!("Invalid response from server: {e}");
-                    true
+        let retry = match AGENT.get(url).call() {
+            Ok(mut res) => {
+                let reader = BufReader::with_capacity(64 * 1024, res.body_mut().with_config().limit(u64::MAX).reader());
+                let mut de = serde_json::Deserializer::from_reader(reader);
+                match make_seed().deserialize(&mut de) {
+                    Ok(v) => return Ok(v),
+                    Err(e) => {
+                        last = format!("Invalid response from server: {e}");
+                        true
+                    }
                 }
-            },
+            }
             Err(e) => {
                 let retry = match e {
                     ureq::Error::StatusCode(c) => c == 429 || c >= 500,
@@ -66,6 +74,11 @@ pub fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
         std::thread::sleep(Duration::from_millis(250 * (attempt + 1)));
     }
     Err(last)
+}
+
+/// GET + JSON decode, 3 attempts; retries network/parse errors, 429 and 5xx.
+pub fn get_json<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    get_json_seed(url, || std::marker::PhantomData::<T>)
 }
 
 pub fn get_text(url: &str, user_agent: Option<&str>) -> Result<String, String> {
@@ -87,22 +100,29 @@ pub fn head_status(url: &str) -> Result<u16, String> {
 pub fn download_to(
     url: &str,
     dest: &Path,
+    max_bytes: u64,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<(), String> {
     let mut res = AGENT.get(url).call().map_err(describe)?;
     let total = res.body().content_length();
-    let mut reader = res.body_mut().with_config().limit(u64::MAX).reader();
-    let mut file = std::fs::File::create(dest).map_err(|e| format!("Can't write update file: {e}"))?;
-    let mut buf = vec![0u8; 64 * 1024];
+    if total.is_some_and(|t| t > max_bytes) {
+        return Err("File too large".into());
+    }
+    let mut reader = res.body_mut().with_config().limit(max_bytes).reader();
+    let mut file = std::fs::File::create(dest).map_err(|e| format!("Can't write file: {e}"))?;
+    let mut buf = [0u8; 64 * 1024];
     let mut done = 0u64;
     loop {
         let n = reader.read(&mut buf).map_err(|e| format!("Download failed: {e}"))?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|e| format!("Can't write update file: {e}"))?;
-        done += n as u64;
+        done = done.saturating_add(n as u64);
+        if done > max_bytes {
+            return Err("File too large".into());
+        }
+        file.write_all(&buf[..n]).map_err(|e| format!("Can't write file: {e}"))?;
         progress(done, total);
     }
-    file.sync_all().map_err(|e| format!("Can't write update file: {e}"))
+    file.sync_all().map_err(|e| format!("Can't write file: {e}"))
 }

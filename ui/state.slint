@@ -63,6 +63,7 @@ export struct Rail {
 export struct Listing {
     cats: [Cat],
     cat: int,
+    cat-query: string,
     items: [Item],
     loading: bool,
     error: string,
@@ -131,12 +132,15 @@ export global App {
     in property <bool> has-xtream;
     // What is still loading, e.g. "Loading movies…"; empty when idle.
     in property <string> busy;
-    // A details or episodes page scrolled under the top bar.
+    // The active page or a details/episodes overlay scrolled under the top bar.
+    in-out property <bool> page-scrolled;
     in-out property <bool> overlay-scrolled;
 
     // Lazy data: bindings pass an epoch so they re-ask when new results land.
     in property <int> image-epoch;
     in property <int> epg-epoch;
+    // Bumped when EPG data is cleared/refreshed (source change or 10-minute refresh).
+    in property <int> epg-reset;
     in property <int> fav-epoch;
     in property <int> clock;
     pure callback image(string, int) -> image;

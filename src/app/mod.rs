@@ -66,7 +66,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     win.run()?;
     // A downloaded update the user didn't install goes in on quit, without restarting the app.
     with(|c| {
-        c.save_progress();
+        c.save_progress_sync();
         if let Some(path) = c.st.borrow_mut().update.path.take() {
             let _ = updater::install(&path, false);
         }
@@ -116,6 +116,30 @@ struct UpdateState {
     progress: f32,
 }
 
+/// Zero-copy filtered view over `raw[k]`: when `indices` is None, every entry
+/// in `raw[k]` is shown directly without allocating an index vector.
+#[derive(Default)]
+struct Shown {
+    indices: Option<Arc<Vec<u32>>>,
+    categories: Option<Vec<Category>>,
+}
+
+enum ShownIndices<'a> {
+    Range(std::ops::Range<u32>),
+    Slice(std::slice::Iter<'a, u32>),
+}
+
+impl Iterator for ShownIndices<'_> {
+    type Item = u32;
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Range(r) => r.next(),
+            Self::Slice(s) => s.next().copied(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     sources: Vec<Source>,
@@ -123,15 +147,13 @@ struct State {
     /// Bumped when the active source changes, so late results for the old one are dropped.
     generation: u64,
     raw: [Arc<Catalog>; 3],
-    /// After the country/language filter (the same list as `raw` when no filter is set).
-    shown: [Arc<Catalog>; 3],
+    /// After the country/language filter (zero-copy view into `raw`).
+    shown: [Shown; 3],
     filtered: [bool; 3],
     /// The filter matched nothing in this list, so it is shown unfiltered.
     fallback: [bool; 3],
     loading: [bool; 3],
     errors: [String; 3],
-    /// Hash of id -> (kind, position) in `raw`; `find` checks the id.
-    index: HashMap<u64, (u8, u32)>,
     /// Selected category per kind ("" = all), the ids behind the listed rows, and the category filter text.
     cats: [String; 3],
     cat_ids: [Vec<String>; 3],
@@ -144,7 +166,8 @@ struct State {
     saved_at: i64,
     settings: Settings,
     query: String,
-    spotlight: Option<String>,
+    /// `(kind, id)` of the Home hero so cross-kind numeric ids never collide.
+    spotlight: Option<(usize, String)>,
     featured: [Option<String>; 3],
     series: Option<SeriesState>,
     movie: Option<MovieState>,
@@ -153,21 +176,40 @@ struct State {
     /// Per source: (message, ok, busy).
     status: HashMap<String, (String, bool, bool)>,
     update: UpdateState,
-    /// The live list as shown (positions in `shown[0]`), for previous/next channel.
-    live_order: Vec<u32>,
+    /// The live list as shown (positions in `raw[0]`, None = `0..raw[0].len()`), for previous/next channel.
+    live_order: Option<Arc<Vec<u32>>>,
     libmpv: Option<Result<String, String>>,
     started_libmpv: Option<String>,
 }
 
-fn key(id: &str) -> u64 {
-    id.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
-}
-
 impl State {
+    /// An entry of a known kind (`0` = live, `1` = movie, `2` = series) by id.
+    #[inline]
+    fn find_kind(&self, k: usize, id: &str) -> Option<EntryRef<'_>> {
+        self.raw.get(k)?.find(id)
+    }
+
     /// A channel, movie or show of the active source by id.
-    fn find(&self, id: &str) -> Option<&Channel> {
-        let &(k, i) = self.index.get(&key(id))?;
-        self.raw[k as usize].channels.get(i as usize).filter(|c| c.id == id)
+    fn find(&self, id: &str) -> Option<EntryRef<'_>> {
+        self.raw.iter().find_map(|c| c.find(id))
+    }
+
+    #[inline]
+    fn shown_len(&self, k: usize) -> usize {
+        self.shown[k].indices.as_ref().map_or(self.raw[k].len(), |v| v.len())
+    }
+
+    #[inline]
+    fn shown_categories(&self, k: usize) -> &[Category] {
+        self.shown[k].categories.as_deref().unwrap_or(&self.raw[k].categories)
+    }
+
+    #[inline]
+    fn shown_indices(&self, k: usize) -> ShownIndices<'_> {
+        match &self.shown[k].indices {
+            Some(v) => ShownIndices::Slice(v.iter()),
+            None => ShownIndices::Range(0..self.raw[k].len() as u32),
+        }
     }
 
     fn any_loading(&self) -> bool {
@@ -312,7 +354,7 @@ impl Ctl {
         let weak = w.as_weak();
         let images = images::new(bump(&weak, |a| a.get_image_epoch(), |a, v| a.set_image_epoch(v)));
         let cats = catalogs.clone();
-        let epg = Lazy::new(4, 3000, move |ch: Channel| Some(cats.epg(&ch, 8)), Rc::new, bump(&weak, |a| a.get_epg_epoch(), |a, v| a.set_epg_epoch(v)));
+        let epg = Lazy::new(3, 400, move |ch: Channel| Some(cats.epg(&ch, 8)), Rc::new, bump(&weak, |a| a.get_epg_epoch(), |a, v| a.set_epg_epoch(v)));
         let settings = store.settings();
         let st = State {
             favorites: store.favorites().into_iter().collect(),
@@ -341,10 +383,7 @@ impl Ctl {
         ctl.timers[0].start(slint::TimerMode::Repeated, std::time::Duration::from_secs(15), || with(|c| c.tick()));
         // Guide data goes stale as programmes end; ask again every ten minutes.
         ctl.timers[1].start(slint::TimerMode::Repeated, std::time::Duration::from_secs(600), || {
-            with(|c| {
-                c.epg.clear();
-                c.bump_epg();
-            })
+            with(|c| c.reset_epg())
         });
         ctl.refresh_sources();
         ctl.render_prefs();
@@ -359,9 +398,12 @@ impl Ctl {
         self.win.upgrade()
     }
 
-    fn bump_epg(&self) {
+    fn reset_epg(&self) {
+        self.epg.clear();
+        self.catalogs.clear_epg();
         if let Some(w) = self.w() {
             let a = w.global::<App>();
+            a.set_epg_reset(a.get_epg_reset() + 1);
             a.set_epg_epoch(a.get_epg_epoch() + 1);
         }
     }
@@ -388,8 +430,8 @@ impl Ctl {
             on
         });
         a.on_navigate(|p| with(|c| c.navigate(p)));
-        a.on_activate(|it| with(|c| c.activate(&it.id)));
-        a.on_open(|it| with(|c| c.open(&it.id)));
+        a.on_activate(|it| with(|c| c.activate(&it.id, usize::try_from(it.kind).ok().filter(|&k| k < 3))));
+        a.on_open(|it| with(|c| c.open(&it.id, usize::try_from(it.kind).ok().filter(|&k| k < 3))));
         a.on_close_movie(|| {
             with(|c| {
                 c.st.borrow_mut().movie = None;
@@ -401,7 +443,7 @@ impl Ctl {
             with(|c| {
                 let Some(k) = kind_of_page(p) else { return };
                 c.st.borrow_mut().cat_query[k] = q.to_string();
-                c.rebuild_listing(k);
+                c.rebuild_listing_cats(k);
             })
         });
         a.on_toggle_fav(|id| with(|c| c.toggle_fav(&id)));
@@ -458,8 +500,8 @@ impl Ctl {
         p.on_stop(|| with(|c| c.stop()));
         // The playing item is always in recents, so activate can find it again.
         p.on_retry(|| with(|c| {
-            if let Some(id) = c.w().map(|w| w.global::<crate::Player>().get_item().id) {
-                c.activate(&id);
+            if let Some(it) = c.w().map(|w| w.global::<crate::Player>().get_item()) {
+                c.activate(&it.id, usize::try_from(it.kind).ok().filter(|&k| k < 3));
             }
         }));
         p.on_seek(|v| with(|c| c.player.seek(v)));
@@ -547,10 +589,15 @@ impl Ctl {
 
     // ---- lookups ----
 
-    fn lookup(&self, id: &str) -> Option<Channel> {
+    fn lookup(&self, id: &str, kind: Option<usize>) -> Option<Channel> {
         let st = self.st.borrow();
-        if let Some(ch) = st.find(id) {
-            return Some(ch.clone());
+        if let Some(k) = kind
+            && let Some(e) = st.find_kind(k, id)
+        {
+            return Some(e.to_channel());
+        }
+        if let Some(e) = st.find(id) {
+            return Some(e.to_channel());
         }
         if let Some(ch) = st.queue.iter().chain(&st.recent).find(|c| c.id == id) {
             return Some(ch.clone());
@@ -572,7 +619,7 @@ impl Ctl {
             if !st.active.as_ref().is_some_and(Source::is_xtream) {
                 return None;
             }
-            st.find(id).filter(|c| c.kind == StreamKind::Live).cloned()
+            st.find_kind(0, id).map(EntryRef::to_channel)
         };
         self.epg.get(id, input).unwrap_or_default()
     }
@@ -592,6 +639,7 @@ impl Ctl {
             self.rebuild_movie();
         }
         let a = w.global::<App>();
+        a.set_page_scrolled(false);
         a.set_page(p);
         if p == Page::Settings && !a.get_update_nudge().is_empty() {
             a.set_update_nudge("".into());
@@ -599,16 +647,17 @@ impl Ctl {
     }
 
     /// Play it, or open the show's episodes.
-    fn activate(&self, id: &str) {
-        let Some(ch) = self.lookup(id) else { return };
+    fn activate(&self, id: &str, kind: Option<usize>) {
+        let Some(ch) = self.lookup(id, kind) else { return };
         if ch.is_show() { self.open_series(ch) } else { self.play(ch) }
     }
 
     /// A poster was clicked: movies open their details page.
-    fn open(&self, id: &str) {
-        match self.lookup(id) {
+    fn open(&self, id: &str, kind: Option<usize>) {
+        match self.lookup(id, kind) {
             Some(ch) if ch.kind == StreamKind::Movie => self.open_movie(ch),
-            Some(_) => self.activate(id),
+            Some(ch) if ch.is_show() => self.open_series(ch),
+            Some(ch) => self.play(ch),
             None => {}
         }
     }
@@ -633,13 +682,25 @@ impl Ctl {
             let st = self.st.borrow();
             let pl = w.global::<crate::Player>();
             let strip: Vec<Item> = if live {
-                let chans = &st.shown[0].channels;
-                let at = st.live_order.iter().position(|&i| chans[i as usize].id == ch.id);
+                let raw = &st.raw[0];
+                let raw_i = raw.find_idx(&ch.id);
+                let (len, at) = match &st.live_order {
+                    Some(order) => (order.len(), raw_i.and_then(|ri| order.iter().position(|&i| i as usize == ri))),
+                    None => (raw.len(), raw_i),
+                };
                 if let Some(at) = at {
                     // The Live TV page highlights what plays, also after previous/next.
                     w.global::<App>().set_live_hot(at as i32);
                 }
-                around(st.live_order.len(), at.unwrap_or(0)).map(|j| views::item(&chans[st.live_order[j] as usize])).collect()
+                around(len, at.unwrap_or(0))
+                    .filter_map(|j| {
+                        let ri = match &st.live_order {
+                            Some(order) => order[j] as usize,
+                            None => j,
+                        };
+                        raw.get(ri).map(views::item_entry)
+                    })
+                    .collect()
             } else {
                 let at = st.queue.iter().position(|q| q.id == ch.id);
                 at.map(|at| {
@@ -688,9 +749,22 @@ impl Ctl {
         let next = {
             let st = self.st.borrow();
             if p.get_live() {
-                let (chans, order) = (&st.shown[0].channels, &st.live_order);
-                let Some(at) = order.iter().position(|&i| chans[i as usize].id == current.as_str()) else { return };
-                chans[order[(at as i64 + d as i64).rem_euclid(order.len() as i64) as usize] as usize].clone()
+                let raw = &st.raw[0];
+                let Some(raw_i) = raw.find_idx(current.as_str()) else { return };
+                match &st.live_order {
+                    Some(order) if !order.is_empty() => {
+                        let Some(at) = order.iter().position(|&i| i as usize == raw_i) else { return };
+                        let next_i = order[(at as i64 + d as i64).rem_euclid(order.len() as i64) as usize] as usize;
+                        let Some(e) = raw.get(next_i) else { return };
+                        e.to_channel()
+                    }
+                    None if !raw.is_empty() => {
+                        let next_i = (raw_i as i64 + d as i64).rem_euclid(raw.len() as i64) as usize;
+                        let Some(e) = raw.get(next_i) else { return };
+                        e.to_channel()
+                    }
+                    _ => return,
+                }
             } else {
                 let Some(at) = st.queue.iter().position(|q| q.id == current.as_str()) else { return };
                 let Some(ch) = at.checked_add_signed(d as isize).and_then(|i| st.queue.get(i)) else { return };
@@ -714,21 +788,42 @@ impl Ctl {
     }
 
     fn set_progress(&self, id: &str, pos: f64, dur: f64) {
-        let p = Progress { pos, dur, at: now_ms() };
-        self.store.set_progress(id, p);
-        let mut st = self.st.borrow_mut();
-        st.progress.insert(id.to_string(), p);
-        st.saved_at = p.at;
+        self.write_progress(id, pos, dur, false);
     }
 
-    /// Remember how far the playing movie or episode got.
+    fn write_progress(&self, id: &str, pos: f64, dur: f64, sync: bool) {
+        let p = Progress { pos, dur, at: now_ms() };
+        {
+            let mut st = self.st.borrow_mut();
+            st.progress.insert(id.to_string(), p);
+            st.saved_at = p.at;
+        }
+        if sync {
+            self.store.set_progress(id, p);
+        } else {
+            let store = self.store.clone();
+            let id = id.to_string();
+            std::thread::spawn(move || store.set_progress(&id, p));
+        }
+    }
+
+    /// Remember how far the playing movie or episode got (non-blocking disk write).
     fn save_progress(&self) {
+        self.save_progress_inner(false);
+    }
+
+    /// Flush progress synchronously before exiting.
+    fn save_progress_sync(&self) {
+        self.save_progress_inner(true);
+    }
+
+    fn save_progress_inner(&self, sync: bool) {
         let Some(w) = self.w() else { return };
         let p = w.global::<crate::Player>();
         if !p.get_active() || p.get_live() || !self.player.started() || p.get_position() < 1.0 {
             return;
         }
-        self.set_progress(&p.get_item().id, p.get_position() as f64, p.get_duration() as f64);
+        self.write_progress(&p.get_item().id, p.get_position() as f64, p.get_duration() as f64, sync);
     }
 
     fn on_player_event(&self, e: player::Event) {
@@ -841,7 +936,7 @@ impl Ctl {
                 st.raw = Default::default();
                 st.shown = Default::default();
                 st.fallback = Default::default();
-                st.index.clear();
+                st.live_order = None;
                 st.errors = Default::default();
                 st.cats = Default::default();
                 st.cat_query = Default::default();
@@ -858,14 +953,15 @@ impl Ctl {
         }
         self.render_sources();
         if changed {
-            self.epg.clear();
+            self.reset_epg();
             self.rebuild_all();
             self.load(0, false, true);
         }
     }
 
-    /// Load one list of the active source; live first, then movies and series alongside.
-    fn load(&self, k: usize, force: bool, then_vod: bool) {
+    /// Load one list of the active source; when `chain` is true, loads Live -> Movies -> Series
+    /// sequentially so peak RAM never stacks two fetches and single-connection providers stay happy.
+    fn load(&self, k: usize, force: bool, chain: bool) {
         let (id, generation) = {
             let mut st = self.st.borrow_mut();
             let Some(src) = st.active.clone() else { return };
@@ -881,11 +977,11 @@ impl Ctl {
         let cats = self.catalogs.clone();
         std::thread::spawn(move || {
             let res = cats.load(&id, KINDS[k], force);
-            ui(move |c| c.loaded(k, generation, res, force, then_vod));
+            ui(move |c| c.loaded(k, generation, res, force, chain));
         });
     }
 
-    fn loaded(&self, k: usize, generation: u64, res: Result<Arc<Catalog>, String>, force: bool, then_vod: bool) {
+    fn loaded(&self, k: usize, generation: u64, res: Result<Arc<Catalog>, String>, force: bool, chain: bool) {
         {
             let mut st = self.st.borrow_mut();
             if st.generation != generation {
@@ -897,15 +993,9 @@ impl Ctl {
                 Err(e) => st.errors[k] = e,
             }
             filter_kind(&mut st, k);
-            let st = &mut *st;
-            st.index.retain(|_, (kind, _)| *kind as usize != k);
-            for (i, ch) in st.raw[k].channels.iter().enumerate() {
-                st.index.insert(key(&ch.id), (k as u8, i as u32));
-            }
         }
-        if then_vod {
-            self.load(1, force, false);
-            self.load(2, force, false);
+        if chain && k < 2 {
+            self.load(k + 1, force, true);
         }
         self.rebuild_listing(k);
         self.rebuild_home();
@@ -1053,7 +1143,7 @@ impl Ctl {
                     Err(e) => c.set_status(&id, e, false, false),
                 }
                 if c.st.borrow().active.as_ref().is_some_and(|s| s.id == id) {
-                    c.epg.clear();
+                    c.reset_epg();
                     c.load(0, false, true);
                 }
             });
@@ -1252,61 +1342,119 @@ impl Ctl {
         self.rebuild_series();
     }
 
-    fn rebuild_listing(&self, k: usize) {
-        let Some(w) = self.w() else { return };
-        let mut st = self.st.borrow_mut();
-        let st = &mut *st;
-        let shown = st.shown[k].clone();
-        let sel = st.cats[k].clone();
+    fn build_cats(st: &mut State, k: usize) -> (slint::ModelRc<Cat>, i32) {
         let live = k == 0;
-        let mut idx: Vec<u32> = shown
-            .channels
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| sel.is_empty() || c.group_id.as_deref() == Some(&sel) || c.group.as_deref() == Some(&sel))
-            .map(|(i, _)| i as u32)
-            .collect();
-        let name = |i: &u32| views::clean_title(&shown.channels[*i as usize].name, live).to_lowercase();
-        match st.sort {
-            1 => idx.sort_by_cached_key(name),
-            2 => idx.sort_by_cached_key(|i| std::cmp::Reverse(name(i))),
-            _ => {}
-        }
-        // Categories in the provider's order unless sorted; the filter box narrows them.
         let q = st.cat_query[k].trim().to_lowercase();
-        let mut cats: Vec<&Category> =
-            shown.categories.iter().filter(|c| live || c.count > 0).filter(|c| q.is_empty() || c.name.to_lowercase().contains(&q)).collect();
+        let shown_len = st.shown_len(k);
+        let mut cats: Vec<&Category> = st
+            .shown_categories(k)
+            .iter()
+            .filter(|c| live || c.count > 0)
+            .filter(|c| q.is_empty() || filters::contains_ignore_case(&c.name, &q))
+            .collect();
         match st.sort {
             1 => cats.sort_by_cached_key(|c| c.name.to_lowercase()),
             2 => cats.sort_by_cached_key(|c| std::cmp::Reverse(c.name.to_lowercase())),
             _ => {}
         }
-        let mut list = vec![Cat { id: "".into(), name: ["All Channels", "All Movies", "All Shows"][k].into(), count: count(shown.channels.len()).into() }];
+        let mut list = vec![Cat { id: "".into(), name: ["All Channels", "All Movies", "All Shows"][k].into(), count: count(shown_len).into() }];
         list.extend(cats.iter().map(|c| Cat { id: c.id.as_str().into(), name: c.name.as_str().into(), count: count(c.count).into() }));
+        let sel = st.cats[k].as_str();
+        let cat = list.iter().position(|c| c.id == sel).map_or(-1, |i| i as i32);
         st.cat_ids[k] = list.iter().map(|c| c.id.to_string()).collect();
-        let cat = list.iter().position(|c| c.id == sel.as_str()).map_or(-1, |i| i as i32);
+        (model(list), cat)
+    }
+
+    /// Update only the category sidebar without re-filtering or re-sorting 180k items.
+    fn rebuild_listing_cats(&self, k: usize) {
+        let Some(w) = self.w() else { return };
+        let (cats, cat, cat_query) = {
+            let mut st = self.st.borrow_mut();
+            let (cats, cat) = Self::build_cats(&mut st, k);
+            (cats, cat, SharedString::from(st.cat_query[k].as_str()))
+        };
+        let a = w.global::<App>();
+        match k {
+            0 => {
+                let mut cur = a.get_live();
+                cur.cats = cats;
+                cur.cat = cat;
+                cur.cat_query = cat_query;
+                a.set_live(cur);
+            }
+            1 => {
+                let mut cur = a.get_movies();
+                cur.cats = cats;
+                cur.cat = cat;
+                cur.cat_query = cat_query;
+                a.set_movies(cur);
+            }
+            _ => {
+                let mut cur = a.get_shows();
+                cur.cats = cats;
+                cur.cat = cat;
+                cur.cat_query = cat_query;
+                a.set_shows(cur);
+            }
+        }
+    }
+
+    fn rebuild_listing(&self, k: usize) {
+        let Some(w) = self.w() else { return };
+        let mut st = self.st.borrow_mut();
+        let st = &mut *st;
+        let raw = st.raw[k].clone();
+        let sel = st.cats[k].clone();
+        let live = k == 0;
+        let (idx, is_empty) = if sel.is_empty() && st.sort == 0 {
+            let idx = st.shown[k].indices.clone();
+            let empty = st.shown_len(k) == 0;
+            (idx, empty)
+        } else {
+            let mut v: Vec<u32> = if sel.is_empty() {
+                st.shown_indices(k).collect()
+            } else {
+                st.shown_indices(k)
+                    .filter(|&i| {
+                        raw.get(i as usize).is_some_and(|e| e.group_id() == Some(sel.as_str()) || e.group() == Some(sel.as_str()))
+                    })
+                    .collect()
+            };
+            let name = |i: &u32| views::clean_title(raw.get(*i as usize).map_or("", |e| e.name()), live).to_lowercase();
+            match st.sort {
+                1 => v.sort_by_cached_key(name),
+                2 => v.sort_by_cached_key(|i| std::cmp::Reverse(name(i))),
+                _ => {}
+            }
+            v.shrink_to_fit();
+            let empty = v.is_empty();
+            (Some(Arc::new(v)), empty)
+        };
+        let (cats, cat) = Self::build_cats(st, k);
         let hero = if live {
             Hero::default()
         } else {
             // A random title with art from the top of the list, kept until it leaves the list.
             // Not while loading, so the hero doesn't change under the user when the list lands.
-            let keep = st.featured[k].as_ref().is_some_and(|id| st.find(id).is_some());
+            let keep = st.featured[k].as_ref().is_some_and(|id| raw.find(id).is_some());
             if !keep && !st.loading[k] {
-                let with_art: Vec<&Channel> = shown.channels.iter().take(12).filter(|c| c.logo.is_some()).collect();
-                let pool: Vec<&Channel> = if with_art.is_empty() { shown.channels.iter().take(12).collect() } else { with_art };
-                st.featured[k] = pick_random(&pool).map(|c| c.id.clone());
+                let top: Vec<EntryRef<'_>> = st.shown_indices(k).take(12).filter_map(|i| raw.get(i as usize)).collect();
+                let with_art: Vec<EntryRef<'_>> = top.iter().copied().filter(|e| e.logo().is_some()).collect();
+                let pool = if with_art.is_empty() { &top } else { &with_art };
+                st.featured[k] = pick_random(pool).map(|e| e.id_string());
             }
-            st.featured[k].as_deref().and_then(|id| st.find(id)).map(views::hero).unwrap_or_default()
+            st.featured[k].as_deref().and_then(|id| raw.find(id)).map(views::hero_entry).unwrap_or_default()
         };
         if live {
             st.live_order = idx.clone();
         }
-        let empty = if idx.is_empty() { ["No channels in this category.", "No movies in this category.", "No shows in this category."][k] } else { "" };
+        let empty = if is_empty { ["No channels in this category.", "No movies in this category.", "No shows in this category."][k] } else { "" };
         let note = if st.fallback[k] { "Nothing here matches your country or language filter, so everything is shown." } else { "" };
         let listing = Listing {
-            cats: model(list),
+            cats,
             cat,
-            items: slint::ModelRc::new(Rows { cat: shown, idx }),
+            cat_query: st.cat_query[k].as_str().into(),
+            items: slint::ModelRc::new(Rows { cat: raw, idx }),
             loading: st.loading[k],
             error: st.errors[k].as_str().into(),
             empty: empty.into(),
@@ -1330,7 +1478,7 @@ impl Ctl {
         if st.featured[k].as_deref() == Some(id) {
             return;
         }
-        let Some(hero) = st.find(id).map(views::hero) else { return };
+        let Some(hero) = st.find_kind(k, id).map(views::hero_entry) else { return };
         st.featured[k] = Some(id.to_string());
         set_hero(&w.global::<App>(), k, hero);
     }
@@ -1339,38 +1487,96 @@ impl Ctl {
         let Some(w) = self.w() else { return };
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
-        let [live, movies, series] = &st.shown;
-        let all = || movies.channels.iter().chain(&series.channels).chain(&live.channels);
         // Picked once the lists have landed, so the hero doesn't swap as each one arrives.
-        if st.spotlight.as_ref().is_none_or(|id| st.find(id).is_none()) && !st.any_loading() {
-            let has_art = |c: &&Channel| c.logo.is_some();
-            let vod_art: Vec<&Channel> = movies.channels.iter().take(24).chain(series.channels.iter().take(24)).filter(has_art).collect();
-            let favs: Vec<&Channel> = all().filter(|c| st.favorites.contains(&c.id)).filter(has_art).collect();
+        let keep_spot = st.spotlight.as_ref().is_some_and(|(k, id)| st.find_kind(*k, id).is_some());
+        if !keep_spot && !st.any_loading() {
+            let mut vod_art: Vec<(usize, EntryRef<'_>)> = Vec::new();
+            for k in [1usize, 2] {
+                for i in st.shown_indices(k).take(24) {
+                    if let Some(e) = st.raw[k].get(i as usize).filter(|e| e.logo().is_some()) {
+                        vod_art.push((k, e));
+                    }
+                }
+            }
+            let mut favs_art: Vec<(usize, EntryRef<'_>)> = Vec::new();
+            if !st.favorites.is_empty() {
+                for k in [1usize, 2, 0] {
+                    for id in &st.favorites {
+                        if let Some(e) = st.raw[k].find(id).filter(|e| e.logo().is_some()) {
+                            favs_art.push((k, e));
+                            if favs_art.len() >= 24 {
+                                break;
+                            }
+                        }
+                    }
+                    if favs_art.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+            let first_with_art = || {
+                [1usize, 2, 0].into_iter().find_map(|k| {
+                    st.shown_indices(k)
+                        .filter_map(|i| st.raw[k].get(i as usize))
+                        .find(|e| e.logo().is_some())
+                        .map(|e| (k, e))
+                })
+            };
+            let first_any = || {
+                [1usize, 2, 0]
+                    .into_iter()
+                    .find_map(|k| st.shown_indices(k).next().and_then(|i| st.raw[k].get(i as usize)).map(|e| (k, e)))
+            };
+            let find_recent = |r: &Channel| {
+                let k = r.kind as usize;
+                st.find_kind(k, &r.id).map(|e| (k, e)).or_else(|| {
+                    (0..3).find_map(|kk| st.raw[kk].find(&r.id).map(|e| (kk, e)))
+                })
+            };
             let pick = st
                 .recent
                 .iter()
-                .filter_map(|r| st.find(&r.id))
-                .find(|c| c.logo.is_some())
+                .filter_map(find_recent)
+                .find(|(_, e)| e.logo().is_some())
                 .or_else(|| pick_random(&vod_art).copied())
-                .or_else(|| st.recent.iter().find_map(|r| st.find(&r.id)))
-                .or_else(|| pick_random(&favs).copied())
-                .or_else(|| all().find(has_art))
-                .or_else(|| all().next());
-            st.spotlight = pick.map(|c| c.id.clone());
+                .or_else(|| st.recent.iter().find_map(find_recent))
+                .or_else(|| pick_random(&favs_art).copied())
+                .or_else(first_with_art)
+                .or_else(first_any);
+            st.spotlight = pick.map(|(k, e)| (k, e.id_string()));
         }
-        let hero = st.spotlight.as_deref().and_then(|id| st.find(id)).map(views::hero).unwrap_or_default();
+        let hero = st
+            .spotlight
+            .as_ref()
+            .and_then(|(k, id)| st.find_kind(*k, id))
+            .map(views::hero_entry)
+            .unwrap_or_default();
 
-        let items = |it: &mut dyn Iterator<Item = &Channel>, n: usize| model(it.take(n).map(views::item).collect::<Vec<_>>());
+        let take_items = |k: usize, n: usize| {
+            model(
+                st.shown_indices(k)
+                    .take(n)
+                    .filter_map(|i| st.raw[k].get(i as usize).map(views::item_entry))
+                    .collect::<Vec<_>>(),
+            )
+        };
         let grouped = |words: &[&str]| -> Vec<Item> {
-            live.channels
+            let cat_ok: Vec<bool> = st.raw[0]
+                .categories
                 .iter()
-                .filter(|c| c.group.as_deref().is_some_and(|g| {
-                    let g = g.to_lowercase();
-                    words.iter().any(|w| g.contains(w))
-                }))
-                .take(14)
-                .map(views::item)
-                .collect()
+                .map(|c| words.iter().any(|w| filters::contains_ignore_case(&c.name, w)))
+                .collect();
+            let mut out = Vec::new();
+            for i in st.shown_indices(0) {
+                let Some(e) = st.raw[0].get(i as usize) else { continue };
+                if e.cat_idx().is_some_and(|ci| cat_ok[ci]) {
+                    out.push(views::item_entry(e));
+                    if out.len() >= 14 {
+                        break;
+                    }
+                }
+            }
+            out
         };
         let rail = |title: &str, link: &str, page: Page, kind: i32, items: slint::ModelRc<Item>| Rail { title: title.into(), link: link.into(), page, kind, items };
         // Finished movies and episodes leave Continue Watching.
@@ -1378,21 +1584,27 @@ impl Ctl {
             .recent
             .iter()
             .filter(|c| !c.is_show() && !st.progress.get(&c.id).is_some_and(Progress::finished))
-            .map(|r| Item { progress: st.watched(&r.id), ..views::item(st.find(&r.id).unwrap_or(r)) })
+            .map(|r| {
+                let base = st
+                    .find_kind(r.kind as usize, &r.id)
+                    .map(views::item_entry)
+                    .unwrap_or_else(|| views::item(r));
+                Item { progress: st.watched(&r.id), ..base }
+            })
             .take(14)
             .collect();
         let mut rails = Vec::new();
         if !continuing.is_empty() {
             rails.push(rail("Continue Watching", "", Page::Home, 0, model(continuing)));
         }
-        if !movies.channels.is_empty() {
-            rails.push(rail("Movies", "See all", Page::Movies, 1, items(&mut movies.channels.iter(), 16)));
+        if st.shown_len(1) > 0 {
+            rails.push(rail("Movies", "See all", Page::Movies, 1, take_items(1, 16)));
         }
-        if !series.channels.is_empty() {
-            rails.push(rail("TV Shows", "See all", Page::Shows, 1, items(&mut series.channels.iter(), 16)));
+        if st.shown_len(2) > 0 {
+            rails.push(rail("TV Shows", "See all", Page::Shows, 1, take_items(2, 16)));
         }
-        if !live.channels.is_empty() {
-            rails.push(rail("Live Now", "Open guide", Page::Live, 0, items(&mut live.channels.iter(), 16)));
+        if st.shown_len(0) > 0 {
+            rails.push(rail("Live Now", "Open guide", Page::Live, 0, take_items(0, 16)));
         }
         for (title, words) in [("Sports", &["sport", "espn", "nfl", "nba"][..]), ("News", &["news", "cnn", "bbc", "fox"][..])] {
             let list = grouped(words);
@@ -1400,8 +1612,23 @@ impl Ctl {
                 rails.push(rail(title, "Open guide", Page::Live, 0, model(list)));
             }
         }
-        if st.recent.is_empty() {
-            let favs: Vec<Item> = all().filter(|c| st.favorites.contains(&c.id)).take(14).map(views::item).collect();
+        if st.recent.is_empty() && !st.favorites.is_empty() {
+            let mut favs = Vec::new();
+            for k in [1usize, 2, 0] {
+                let mut idxs: Vec<usize> = st.favorites.iter().filter_map(|id| st.raw[k].find_idx(id)).collect();
+                idxs.sort_unstable();
+                for i in idxs {
+                    if let Some(e) = st.raw[k].get(i) {
+                        favs.push(views::item_entry(e));
+                        if favs.len() >= 14 {
+                            break;
+                        }
+                    }
+                }
+                if favs.len() >= 14 {
+                    break;
+                }
+            }
             if !favs.is_empty() {
                 rails.push(rail("Your Favorites", "See all", Page::Favorites, 0, model(favs)));
             }
@@ -1433,7 +1660,14 @@ impl Ctl {
         let Some(w) = self.w() else { return };
         let st = self.st.borrow();
         // Favorites ignore the country/language filter, like before.
-        let favs = |k: usize| -> Vec<Item> { st.raw[k].channels.iter().filter(|c| st.favorites.contains(&c.id)).map(views::item).collect() };
+        let favs = |k: usize| -> Vec<Item> {
+            if st.favorites.is_empty() {
+                return Vec::new();
+            }
+            let mut idxs: Vec<usize> = st.favorites.iter().filter_map(|id| st.raw[k].find_idx(id)).collect();
+            idxs.sort_unstable();
+            idxs.into_iter().filter_map(|i| st.raw[k].get(i).map(views::item_entry)).collect()
+        };
         let (mut live, mut vod) = (favs(0), [favs(1), favs(2)].concat());
         sort_items(&mut live, st.sort);
         sort_items(&mut vod, st.sort);
@@ -1450,12 +1684,17 @@ impl Ctl {
         let q = st.query.trim().to_lowercase();
         let mut found: [(Vec<Item>, usize); 3] = Default::default();
         if !q.is_empty() {
-            for (k, cat) in st.shown.iter().enumerate() {
-                let hits = cat.channels.iter().filter(|c| c.name.to_lowercase().contains(&q) || c.group.as_deref().is_some_and(|g| g.to_lowercase().contains(&q)));
-                for c in hits {
-                    found[k].1 += 1;
-                    if found[k].0.len() < CAP {
-                        found[k].0.push(views::item(c));
+            for k in 0..3 {
+                let raw = &st.raw[k];
+                let cat_hit: Vec<bool> = raw.categories.iter().map(|c| filters::contains_ignore_case(&c.name, &q)).collect();
+                for i in st.shown_indices(k) {
+                    let Some(e) = raw.get(i as usize) else { continue };
+                    let hit = e.cat_idx().is_some_and(|ci| cat_hit[ci]) || filters::contains_ignore_case(e.name(), &q);
+                    if hit {
+                        found[k].1 += 1;
+                        if found[k].0.len() < CAP {
+                            found[k].0.push(views::item_entry(e));
+                        }
                     }
                 }
             }
@@ -1698,10 +1937,13 @@ fn filter_kind(st: &mut State, k: usize) {
     let filtered = filters::apply_content_filter(&st.raw[k], &st.settings.country_filter, &st.settings.language_filter);
     st.filtered[k] = filtered.is_some();
     // Movie and show categories often name no country or language; an empty page helps no one.
-    st.fallback[k] = k > 0 && filtered.as_ref().is_some_and(|c| c.channels.is_empty()) && !st.raw[k].channels.is_empty();
+    st.fallback[k] = k > 0 && filtered.as_ref().is_some_and(|f| f.indices.is_empty()) && !st.raw[k].is_empty();
     st.shown[k] = match filtered {
-        Some(c) if !st.fallback[k] => Arc::new(c),
-        _ => st.raw[k].clone(),
+        Some(f) if !st.fallback[k] => Shown {
+            indices: Some(Arc::new(f.indices)),
+            categories: Some(f.categories),
+        },
+        _ => Shown::default(),
     };
 }
 

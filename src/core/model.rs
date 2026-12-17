@@ -1,6 +1,9 @@
 //! Data types shared by the core services and the UI layer.
 //! Field names follow the old Electron app's JSON so its store can be imported.
 
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -50,10 +53,11 @@ impl Source {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
+#[repr(u8)]
 pub enum StreamKind {
-    Live,
-    Movie,
-    Series,
+    Live = 0,
+    Movie = 1,
+    Series = 2,
 }
 
 impl StreamKind {
@@ -62,6 +66,15 @@ impl StreamKind {
             StreamKind::Live => "live",
             StreamKind::Movie => "movie",
             StreamKind::Series => "series",
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(StreamKind::Live),
+            1 => Some(StreamKind::Movie),
+            2 => Some(StreamKind::Series),
+            _ => None,
         }
     }
 }
@@ -120,10 +133,689 @@ pub struct Category {
     pub count: usize,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+const FNV_OFFSET: u64 = 0xcbf29ce484222325;
+const FNV_PRIME: u64 = 0x100000001b3;
+const BIN_MAGIC: &[u8; 8] = b"PIUCAT03";
+const MAX_BIN_ENTRIES: usize = 5_000_000;
+const MAX_BIN_STRINGS: usize = 512 << 20;
+
+#[inline]
+pub fn fnv1a(s: &str) -> u64 {
+    s.bytes().fold(FNV_OFFSET, |h, b| (h ^ b as u64).wrapping_mul(FNV_PRIME))
+}
+
+/// FNV-1a of `"{a}{sep}{b}"` without allocating.
+#[inline]
+pub fn fnv1a_pair(a: &str, sep: u8, b: &str) -> u64 {
+    let h = a.bytes().fold(FNV_OFFSET, |h, x| (h ^ x as u64).wrapping_mul(FNV_PRIME));
+    let h = (h ^ sep as u64).wrapping_mul(FNV_PRIME);
+    b.bytes().fold(h, |h, x| (h ^ x as u64).wrapping_mul(FNV_PRIME))
+}
+
+pub fn parse_year(date: &str) -> u16 {
+    let d = date.trim();
+    if d.len() >= 4 && d.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+        d[..4].parse().unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+pub fn parse_rating_x10(s: &str) -> u16 {
+    match s.trim().parse::<f32>() {
+        Ok(v) if v.is_finite() && v > 0.0 => (v * 10.0).round().clamp(1.0, u16::MAX as f32) as u16,
+        _ => 0,
+    }
+}
+
+pub fn format_rating_x10(r: u16) -> String {
+    if r == 0 { String::new() } else { format!("{}.{}", r / 10, r % 10) }
+}
+
+/// Byte offset and length into `Catalog::strings`. `len == 0` means empty/absent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Span {
+    off: u32,
+    len: u16,
+}
+
+impl Span {
+    #[inline]
+    fn get(self, arena: &str) -> &str {
+        if self.len == 0 {
+            ""
+        } else {
+            let start = self.off as usize;
+            &arena[start..start + self.len as usize]
+        }
+    }
+
+    fn valid(self, arena: &str) -> bool {
+        if self.len == 0 {
+            return true;
+        }
+        let start = self.off as usize;
+        let Some(end) = start.checked_add(self.len as usize) else { return false };
+        end <= arena.len() && arena.is_char_boundary(start) && arena.is_char_boundary(end)
+    }
+}
+
+fn push_span(arena: &mut String, s: &str) -> Span {
+    if s.is_empty() {
+        return Span::default();
+    }
+    let mut len = s.len().min(u16::MAX as usize);
+    while !s.is_char_boundary(len) {
+        len -= 1;
+    }
+    let Ok(off) = u32::try_from(arena.len()) else {
+        return Span::default();
+    };
+    arena.push_str(&s[..len]);
+    Span { off, len: len as u16 }
+}
+
+/// Compact fixed-size record (52 bytes) pointing into `Catalog`'s single string arena.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    name: Span,
+    logo: Span,
+    provider_id: Span,
+    /// Non-empty only when the channel's id isn't `{source_id}:{provider_id}` (M3U).
+    id: Span,
+    /// Non-empty only for M3U; Xtream stream URLs are built at play time.
+    url: Span,
+    plot: Span,
+    /// `i32::MIN` = None.
+    number: i32,
+    /// `< categories.len()` indexes `categories`; `>= categories.len()` (and `!= u32::MAX`)
+    /// indexes `extra_group_ids[idx - categories.len()]`.
+    cat_idx: u32,
+    /// 4-digit year; 0 = None.
+    year: u16,
+    /// Rating × 10 rounded; 0 = None.
+    rating_x10: u16,
+    /// `-1` = None.
+    catchup_days: i16,
+    /// `0` = None; `1..` indexes `exts[ext_idx - 1]`.
+    ext_idx: u8,
+    kind: StreamKind,
+}
+
+/// Arena-packed catalog: 250k items live in ~35 MB across a few contiguous allocations
+/// instead of ~350 MB across millions of per-field heap allocations.
+#[derive(Clone, Debug, Default)]
 pub struct Catalog {
-    pub channels: Vec<Channel>,
+    pub source_id: String,
     pub categories: Vec<Category>,
+    extra_group_ids: Vec<String>,
+    exts: Vec<String>,
+    strings: String,
+    entries: Vec<Entry>,
+    index: HashMap<u64, u32>,
+}
+
+/// Borrowed, zero-allocation view of one catalog entry.
+#[derive(Clone, Copy)]
+pub struct EntryRef<'a> {
+    cat: &'a Catalog,
+    idx: usize,
+}
+
+impl<'a> EntryRef<'a> {
+    #[inline]
+    fn e(self) -> &'a Entry {
+        &self.cat.entries[self.idx]
+    }
+
+    #[inline]
+    pub fn index(self) -> usize {
+        self.idx
+    }
+
+    #[inline]
+    pub fn provider_id(self) -> &'a str {
+        self.e().provider_id.get(&self.cat.strings)
+    }
+
+    #[inline]
+    pub fn kind(self) -> StreamKind {
+        self.e().kind
+    }
+
+    #[inline]
+    pub fn is_episode(self) -> bool {
+        let e = self.e();
+        e.kind == StreamKind::Series && e.id.len > 0 && e.id.get(&self.cat.strings).contains(":ep:")
+    }
+
+    #[inline]
+    pub fn is_show(self) -> bool {
+        self.e().kind == StreamKind::Series && !self.is_episode()
+    }
+
+    #[inline]
+    pub fn name(self) -> &'a str {
+        self.e().name.get(&self.cat.strings)
+    }
+
+    #[inline]
+    pub fn logo(self) -> Option<&'a str> {
+        let s = self.e().logo.get(&self.cat.strings);
+        (!s.is_empty()).then_some(s)
+    }
+
+    #[inline]
+    pub fn cat_idx(self) -> Option<usize> {
+        let i = self.e().cat_idx as usize;
+        (i < self.cat.categories.len()).then_some(i)
+    }
+
+    #[inline]
+    pub fn group(self) -> Option<&'a str> {
+        self.cat_idx().map(|i| self.cat.categories[i].name.as_str())
+    }
+
+    #[inline]
+    pub fn group_id(self) -> Option<&'a str> {
+        let raw = self.e().cat_idx;
+        if raw == u32::MAX {
+            return None;
+        }
+        let i = raw as usize;
+        if let Some(c) = self.cat.categories.get(i) {
+            Some(c.id.as_str())
+        } else {
+            self.cat.extra_group_ids.get(i - self.cat.categories.len()).map(String::as_str)
+        }
+    }
+
+    #[inline]
+    pub fn url(self) -> &'a str {
+        self.e().url.get(&self.cat.strings)
+    }
+
+    #[inline]
+    pub fn plot(self) -> Option<&'a str> {
+        let s = self.e().plot.get(&self.cat.strings);
+        (!s.is_empty()).then_some(s)
+    }
+
+    #[inline]
+    pub fn number(self) -> Option<i64> {
+        let n = self.e().number;
+        (n != i32::MIN).then_some(n as i64)
+    }
+
+    #[inline]
+    pub fn catchup_days(self) -> Option<i64> {
+        let n = self.e().catchup_days;
+        (n >= 0).then_some(n as i64)
+    }
+
+    #[inline]
+    pub fn year(self) -> Option<u16> {
+        let y = self.e().year;
+        (y != 0).then_some(y)
+    }
+
+    #[inline]
+    pub fn rating_x10(self) -> Option<u16> {
+        let r = self.e().rating_x10;
+        (r != 0).then_some(r)
+    }
+
+    #[inline]
+    pub fn container_extension(self) -> Option<&'a str> {
+        let i = self.e().ext_idx as usize;
+        (i > 0).then(|| self.cat.exts[i - 1].as_str())
+    }
+
+    #[inline]
+    pub fn id_eq(self, other: &str) -> bool {
+        let e = self.e();
+        if e.id.len > 0 {
+            e.id.get(&self.cat.strings) == other
+        } else {
+            other
+                .strip_prefix(self.cat.source_id.as_str())
+                .and_then(|r| r.strip_prefix(':'))
+                .is_some_and(|pid| pid == e.provider_id.get(&self.cat.strings))
+        }
+    }
+
+    pub fn id_string(self) -> String {
+        let e = self.e();
+        if e.id.len > 0 {
+            e.id.get(&self.cat.strings).to_string()
+        } else {
+            let pid = e.provider_id.get(&self.cat.strings);
+            let mut s = String::with_capacity(self.cat.source_id.len() + 1 + pid.len());
+            s.push_str(&self.cat.source_id);
+            s.push(':');
+            s.push_str(pid);
+            s
+        }
+    }
+
+    /// Materialize a full owned `Channel` (for playback, recents, details overlays).
+    pub fn to_channel(self) -> Channel {
+        Channel {
+            id: self.id_string(),
+            source_id: self.cat.source_id.clone(),
+            provider_id: self.provider_id().to_string(),
+            kind: self.kind(),
+            name: self.name().to_string(),
+            logo: self.logo().map(str::to_string),
+            group: self.group().map(str::to_string),
+            group_id: self.group_id().map(str::to_string),
+            url: self.url().to_string(),
+            epg_channel_id: None,
+            number: self.number(),
+            catchup_days: self.catchup_days(),
+            rating: self.rating_x10().map(format_rating_x10),
+            release_date: self.year().map(|y| y.to_string()),
+            plot: self.plot().map(str::to_string),
+            container_extension: self.container_extension().map(str::to_string),
+        }
+    }
+}
+
+impl Catalog {
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<EntryRef<'_>> {
+        (idx < self.entries.len()).then_some(EntryRef { cat: self, idx })
+    }
+
+    #[inline]
+    pub fn iter(&self) -> impl Iterator<Item = EntryRef<'_>> {
+        (0..self.entries.len()).map(move |idx| EntryRef { cat: self, idx })
+    }
+
+    #[inline]
+    pub fn find_idx(&self, id: &str) -> Option<usize> {
+        let &i = self.index.get(&fnv1a(id))?;
+        let e = self.get(i as usize)?;
+        e.id_eq(id).then_some(i as usize)
+    }
+
+    #[inline]
+    pub fn find(&self, id: &str) -> Option<EntryRef<'_>> {
+        self.find_idx(id).and_then(|i| self.get(i))
+    }
+
+    /// Build a compact catalog from legacy `Channel` records (tests & pre-0.4.1 cache migration).
+    pub fn from_channels(source_id: &str, channels: Vec<Channel>, categories: Vec<Category>) -> Catalog {
+        let mut b = CatalogBuilder::new(source_id, categories.into_iter().map(|c| (c.id, c.name)).collect());
+        for ch in channels {
+            let expected = ch
+                .id
+                .strip_prefix(source_id)
+                .and_then(|r| r.strip_prefix(':'))
+                .is_some_and(|p| p == ch.provider_id);
+            let custom_id = (!expected).then_some(ch.id.as_str());
+            let year = ch.release_date.as_deref().map_or(0, parse_year);
+            let rating_x10 = ch.rating.as_deref().map_or(0, parse_rating_x10);
+            b.push(EntryInput {
+                provider_id: &ch.provider_id,
+                custom_id,
+                kind: ch.kind,
+                name: &ch.name,
+                logo: ch.logo.as_deref(),
+                group_id: ch.group_id.as_deref().or(ch.group.as_deref()),
+                url: &ch.url,
+                plot: ch.plot.as_deref(),
+                number: ch.number,
+                catchup_days: ch.catchup_days,
+                year,
+                rating_x10,
+                ext: ch.container_extension.as_deref(),
+            });
+        }
+        b.finish()
+    }
+
+    /// Stream this catalog into a compact binary file with zero large intermediate allocations.
+    pub fn write_binary(&self, ts: i64, mut w: impl Write) -> io::Result<()> {
+        fn w_u32(w: &mut impl Write, v: u32) -> io::Result<()> {
+            w.write_all(&v.to_le_bytes())
+        }
+        fn w_str(w: &mut impl Write, s: &str) -> io::Result<()> {
+            w_u32(w, u32::try_from(s.len()).map_err(|_| io::ErrorKind::InvalidInput)?)?;
+            w.write_all(s.as_bytes())
+        }
+        w.write_all(BIN_MAGIC)?;
+        w.write_all(&ts.to_le_bytes())?;
+        w_str(&mut w, &self.source_id)?;
+        w_u32(&mut w, self.categories.len() as u32)?;
+        for c in &self.categories {
+            w_str(&mut w, &c.id)?;
+            w_str(&mut w, &c.name)?;
+            w_u32(&mut w, c.count as u32)?;
+        }
+        w_u32(&mut w, self.extra_group_ids.len() as u32)?;
+        for g in &self.extra_group_ids {
+            w_str(&mut w, g)?;
+        }
+        w_u32(&mut w, self.exts.len() as u32)?;
+        for x in &self.exts {
+            w_str(&mut w, x)?;
+        }
+        w_str(&mut w, &self.strings)?;
+        w_u32(&mut w, self.entries.len() as u32)?;
+        let mut rec = [0u8; 48];
+        for e in &self.entries {
+            rec[0..4].copy_from_slice(&e.name.off.to_le_bytes());
+            rec[4..6].copy_from_slice(&e.name.len.to_le_bytes());
+            rec[6..10].copy_from_slice(&e.logo.off.to_le_bytes());
+            rec[10..12].copy_from_slice(&e.logo.len.to_le_bytes());
+            rec[12..16].copy_from_slice(&e.provider_id.off.to_le_bytes());
+            rec[16..18].copy_from_slice(&e.provider_id.len.to_le_bytes());
+            rec[18..22].copy_from_slice(&e.id.off.to_le_bytes());
+            rec[22..24].copy_from_slice(&e.id.len.to_le_bytes());
+            rec[24..28].copy_from_slice(&e.url.off.to_le_bytes());
+            rec[28..30].copy_from_slice(&e.url.len.to_le_bytes());
+            rec[30..34].copy_from_slice(&e.plot.off.to_le_bytes());
+            rec[34..36].copy_from_slice(&e.plot.len.to_le_bytes());
+            rec[36..40].copy_from_slice(&e.number.to_le_bytes());
+            rec[40..44].copy_from_slice(&e.cat_idx.to_le_bytes());
+            rec[44..46].copy_from_slice(&e.year.to_le_bytes());
+            rec[46..48].copy_from_slice(&e.rating_x10.to_le_bytes());
+            w.write_all(&rec)?;
+            let tail = [
+                (e.catchup_days as u16).to_le_bytes()[0],
+                (e.catchup_days as u16).to_le_bytes()[1],
+                e.ext_idx,
+                e.kind as u8,
+            ];
+            w.write_all(&tail)?;
+        }
+        Ok(())
+    }
+
+    /// Stream a compact binary cache back from disk, validating all offsets and UTF-8.
+    pub fn read_binary(mut r: impl Read) -> Option<(i64, Catalog)> {
+        fn r_u32(r: &mut impl Read) -> Option<u32> {
+            let mut b = [0u8; 4];
+            r.read_exact(&mut b).ok()?;
+            Some(u32::from_le_bytes(b))
+        }
+        fn r_str(r: &mut impl Read, max: usize) -> Option<String> {
+            let len = r_u32(r)? as usize;
+            if len > max {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf).ok()?;
+            String::from_utf8(buf).ok()
+        }
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic).ok()?;
+        if &magic != BIN_MAGIC {
+            return None;
+        }
+        let mut ts_b = [0u8; 8];
+        r.read_exact(&mut ts_b).ok()?;
+        let ts = i64::from_le_bytes(ts_b);
+        let source_id = r_str(&mut r, 4096)?;
+        let n_cats = r_u32(&mut r)? as usize;
+        if n_cats > 500_000 {
+            return None;
+        }
+        let mut categories = Vec::with_capacity(n_cats);
+        for _ in 0..n_cats {
+            let id = r_str(&mut r, 4096)?;
+            let name = r_str(&mut r, 4096)?;
+            let count = r_u32(&mut r)? as usize;
+            categories.push(Category { id, name, count });
+        }
+        let n_extra = r_u32(&mut r)? as usize;
+        if n_extra > 500_000 {
+            return None;
+        }
+        let mut extra_group_ids = Vec::with_capacity(n_extra);
+        for _ in 0..n_extra {
+            extra_group_ids.push(r_str(&mut r, 4096)?);
+        }
+        let n_exts = r_u32(&mut r)? as usize;
+        if n_exts > 255 {
+            return None;
+        }
+        let mut exts = Vec::with_capacity(n_exts);
+        for _ in 0..n_exts {
+            exts.push(r_str(&mut r, 256)?);
+        }
+        let strings = r_str(&mut r, MAX_BIN_STRINGS)?;
+        let n_entries = r_u32(&mut r)? as usize;
+        if n_entries > MAX_BIN_ENTRIES {
+            return None;
+        }
+        let max_cat = categories.len().checked_add(extra_group_ids.len())?;
+        let mut entries = Vec::with_capacity(n_entries);
+        let mut index = HashMap::with_capacity(n_entries);
+        let mut buf = [0u8; 52];
+        for i in 0..n_entries {
+            r.read_exact(&mut buf).ok()?;
+            let span = |at: usize| Span {
+                off: u32::from_le_bytes(buf[at..at + 4].try_into().unwrap()),
+                len: u16::from_le_bytes(buf[at + 4..at + 6].try_into().unwrap()),
+            };
+            let name = span(0);
+            let logo = span(6);
+            let provider_id = span(12);
+            let id = span(18);
+            let url = span(24);
+            let plot = span(30);
+            if !(name.valid(&strings)
+                && logo.valid(&strings)
+                && provider_id.valid(&strings)
+                && id.valid(&strings)
+                && url.valid(&strings)
+                && plot.valid(&strings))
+            {
+                return None;
+            }
+            let number = i32::from_le_bytes(buf[36..40].try_into().unwrap());
+            let cat_idx = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+            if cat_idx != u32::MAX && (cat_idx as usize) >= max_cat {
+                return None;
+            }
+            let year = u16::from_le_bytes(buf[44..46].try_into().unwrap());
+            let rating_x10 = u16::from_le_bytes(buf[46..48].try_into().unwrap());
+            let catchup_days = i16::from_le_bytes(buf[48..50].try_into().unwrap());
+            let ext_idx = buf[50];
+            if ext_idx as usize > exts.len() {
+                return None;
+            }
+            let kind = StreamKind::from_u8(buf[51])?;
+            let hash = if id.len > 0 { fnv1a(id.get(&strings)) } else { fnv1a_pair(&source_id, b':', provider_id.get(&strings)) };
+            index.entry(hash).or_insert(i as u32);
+            entries.push(Entry { name, logo, provider_id, id, url, plot, number, cat_idx, year, rating_x10, catchup_days, ext_idx, kind });
+        }
+        Some((ts, Catalog { source_id, categories, extra_group_ids, exts, strings, entries, index }))
+    }
+}
+
+pub struct EntryInput<'a> {
+    pub provider_id: &'a str,
+    /// Only needed when the channel id isn't `{source_id}:{provider_id}` (M3U).
+    pub custom_id: Option<&'a str>,
+    pub kind: StreamKind,
+    pub name: &'a str,
+    pub logo: Option<&'a str>,
+    pub group_id: Option<&'a str>,
+    pub url: &'a str,
+    pub plot: Option<&'a str>,
+    pub number: Option<i64>,
+    pub catchup_days: Option<i64>,
+    pub year: u16,
+    pub rating_x10: u16,
+    pub ext: Option<&'a str>,
+}
+
+/// Builds an arena-packed `Catalog` in a single streaming pass with inline deduplication.
+pub struct CatalogBuilder {
+    source_id: String,
+    categories: Vec<Category>,
+    cat_by_id: HashMap<String, u32>,
+    extra_group_ids: Vec<String>,
+    extra_by_id: HashMap<String, u32>,
+    exts: Vec<String>,
+    strings: String,
+    entries: Vec<Entry>,
+    index: HashMap<u64, u32>,
+}
+
+impl CatalogBuilder {
+    pub fn new(source_id: &str, cats: Vec<(String, String)>) -> Self {
+        let mut categories = Vec::with_capacity(cats.len());
+        let mut cat_by_id = HashMap::with_capacity(cats.len());
+        for (id, name) in cats {
+            let idx = categories.len() as u32;
+            cat_by_id.entry(id.clone()).or_insert(idx);
+            categories.push(Category { id, name, count: 0 });
+        }
+        Self {
+            source_id: source_id.to_string(),
+            categories,
+            cat_by_id,
+            extra_group_ids: Vec::new(),
+            extra_by_id: HashMap::new(),
+            exts: Vec::new(),
+            strings: String::new(),
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
+    }
+
+    /// Ensure a category exists (used by M3U playlists where groups arrive inline).
+    pub fn ensure_category(&mut self, name: &str) -> u32 {
+        if let Some(&idx) = self.cat_by_id.get(name) {
+            return idx;
+        }
+        let idx = self.categories.len() as u32;
+        self.cat_by_id.insert(name.to_string(), idx);
+        self.categories.push(Category { id: name.to_string(), name: name.to_string(), count: 0 });
+        idx
+    }
+
+    fn resolve_cat(&mut self, group_id: Option<&str>) -> u32 {
+        let Some(gid) = group_id.filter(|g| !g.is_empty()) else {
+            return u32::MAX;
+        };
+        if let Some(&idx) = self.cat_by_id.get(gid) {
+            self.categories[idx as usize].count += 1;
+            return idx;
+        }
+        if let Some(&idx) = self.extra_by_id.get(gid) {
+            return self.categories.len() as u32 + idx;
+        }
+        let idx = self.extra_group_ids.len() as u32;
+        self.extra_by_id.insert(gid.to_string(), idx);
+        self.extra_group_ids.push(gid.to_string());
+        self.categories.len() as u32 + idx
+    }
+
+    fn resolve_ext(&mut self, ext: Option<&str>) -> u8 {
+        let Some(ext) = ext.filter(|e| !e.is_empty()) else {
+            return 0;
+        };
+        if let Some(pos) = self.exts.iter().position(|x| x == ext) {
+            return (pos + 1) as u8;
+        }
+        if self.exts.len() >= 255 {
+            return 0;
+        }
+        self.exts.push(ext.to_string());
+        self.exts.len() as u8
+    }
+
+    fn id_eq_at(&self, at: usize, custom_id: Option<&str>, provider_id: &str) -> bool {
+        let e = &self.entries[at];
+        match custom_id {
+            Some(cid) => {
+                if e.id.len > 0 {
+                    e.id.get(&self.strings) == cid
+                } else {
+                    cid.strip_prefix(self.source_id.as_str())
+                        .and_then(|r| r.strip_prefix(':'))
+                        .is_some_and(|pid| pid == e.provider_id.get(&self.strings))
+                }
+            }
+            None => {
+                if e.id.len == 0 {
+                    e.provider_id.get(&self.strings) == provider_id
+                } else {
+                    e.id.get(&self.strings)
+                        .strip_prefix(self.source_id.as_str())
+                        .and_then(|r| r.strip_prefix(':'))
+                        .is_some_and(|pid| pid == provider_id)
+                }
+            }
+        }
+    }
+
+    /// Push one entry; returns false if it was a duplicate id.
+    pub fn push(&mut self, input: EntryInput<'_>) -> bool {
+        let hash = match input.custom_id {
+            Some(cid) => fnv1a(cid),
+            None => fnv1a_pair(&self.source_id, b':', input.provider_id),
+        };
+        if let Some(&prev) = self.index.get(&hash)
+            && self.id_eq_at(prev as usize, input.custom_id, input.provider_id)
+        {
+            return false;
+        }
+        let cat_idx = self.resolve_cat(input.group_id);
+        let ext_idx = self.resolve_ext(input.ext);
+        let entry_idx = self.entries.len() as u32;
+        self.index.entry(hash).or_insert(entry_idx);
+        let e = Entry {
+            name: push_span(&mut self.strings, input.name),
+            logo: input.logo.map_or(Span::default(), |s| push_span(&mut self.strings, s)),
+            provider_id: push_span(&mut self.strings, input.provider_id),
+            id: input.custom_id.map_or(Span::default(), |s| push_span(&mut self.strings, s)),
+            url: push_span(&mut self.strings, input.url),
+            plot: input.plot.map_or(Span::default(), |s| push_span(&mut self.strings, s)),
+            number: input.number.and_then(|n| i32::try_from(n).ok()).filter(|&n| n != i32::MIN).unwrap_or(i32::MIN),
+            cat_idx,
+            year: input.year,
+            rating_x10: input.rating_x10,
+            catchup_days: input.catchup_days.and_then(|n| i16::try_from(n).ok()).filter(|&n| n >= 0).unwrap_or(-1),
+            ext_idx,
+            kind: input.kind,
+        };
+        self.entries.push(e);
+        true
+    }
+
+    pub fn finish(mut self) -> Catalog {
+        self.categories.shrink_to_fit();
+        self.extra_group_ids.shrink_to_fit();
+        self.exts.shrink_to_fit();
+        self.strings.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        self.index.shrink_to_fit();
+        Catalog {
+            source_id: self.source_id,
+            categories: self.categories,
+            extra_group_ids: self.extra_group_ids,
+            exts: self.exts,
+            strings: self.strings,
+            entries: self.entries,
+            index: self.index,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -257,4 +949,89 @@ impl Default for Settings {
 pub struct SourceInput {
     pub name: String,
     pub spec: SourceSpec,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_catalog_binary_round_trip() {
+        assert!(std::mem::size_of::<Entry>() <= 64);
+        let mut b = CatalogBuilder::new("src1", vec![("10".into(), "US | News".into()), ("20".into(), "Movies".into())]);
+        b.push(EntryInput {
+            provider_id: "100",
+            custom_id: None,
+            kind: StreamKind::Live,
+            name: "CNN HD",
+            logo: Some("https://img.example/cnn.png"),
+            group_id: Some("10"),
+            url: "",
+            plot: None,
+            number: Some(42),
+            catchup_days: Some(3),
+            year: 0,
+            rating_x10: 0,
+            ext: None,
+        });
+        // Duplicate provider_id must be dropped inline.
+        b.push(EntryInput {
+            provider_id: "100",
+            custom_id: None,
+            kind: StreamKind::Live,
+            name: "CNN Duplicate",
+            logo: None,
+            group_id: Some("10"),
+            url: "",
+            plot: None,
+            number: None,
+            catchup_days: None,
+            year: 0,
+            rating_x10: 0,
+            ext: None,
+        });
+        b.push(EntryInput {
+            provider_id: "200",
+            custom_id: Some("custom:200"),
+            kind: StreamKind::Movie,
+            name: "Dune",
+            logo: Some("https://img.example/dune.jpg"),
+            group_id: Some("20"),
+            url: "http://stream.example/200.mkv",
+            plot: Some("Desert planet."),
+            number: None,
+            catchup_days: None,
+            year: 2021,
+            rating_x10: 84,
+            ext: Some("mkv"),
+        });
+        let cat = b.finish();
+        assert_eq!(cat.len(), 2);
+        assert_eq!(cat.categories[0].count, 1);
+        assert_eq!(cat.categories[1].count, 1);
+
+        let mut buf = Vec::new();
+        cat.write_binary(1_700_000_000_000, &mut buf).unwrap();
+        let (ts, loaded) = Catalog::read_binary(buf.as_slice()).unwrap();
+        assert_eq!(ts, 1_700_000_000_000);
+        assert_eq!(loaded.len(), 2);
+
+        let e0 = loaded.find("src1:100").unwrap();
+        assert_eq!(e0.name(), "CNN HD");
+        assert_eq!(e0.group(), Some("US | News"));
+        assert_eq!(e0.number(), Some(42));
+        assert_eq!(e0.catchup_days(), Some(3));
+
+        let e1 = loaded.find("custom:200").unwrap();
+        assert_eq!(e1.name(), "Dune");
+        assert_eq!(e1.year(), Some(2021));
+        assert_eq!(e1.rating_x10(), Some(84));
+        assert_eq!(e1.container_extension(), Some("mkv"));
+        assert_eq!(e1.plot(), Some("Desert planet."));
+        assert_eq!(e1.to_channel().rating.as_deref(), Some("8.4"));
+
+        // Corrupt magic or truncated bytes must fail cleanly, never panic.
+        assert!(Catalog::read_binary(&b"BADMAGIC"[..]).is_none());
+        assert!(Catalog::read_binary(&buf[..buf.len() / 2]).is_none());
+    }
 }

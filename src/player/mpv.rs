@@ -108,6 +108,7 @@ api! {
     mpv_render_context_set_update_callback: fn(*mut RenderCtx, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void);
     mpv_render_context_update: fn(*mut RenderCtx) -> u64;
     mpv_render_context_render: fn(*mut RenderCtx, *mut RenderParam) -> c_int;
+    mpv_render_context_report_swap: fn(*mut RenderCtx);
     mpv_render_context_free: fn(*mut RenderCtx);
 }
 
@@ -225,6 +226,9 @@ impl Mpv {
             ("cache", if opts.cache { "yes" } else { "no" }),
             ("cache-secs", "10"),
             ("demuxer-readahead-secs", "20"),
+            // Bound mpv's demuxer cache (defaults are 150 MiB forward + 50 MiB back).
+            ("demuxer-max-bytes", "32MiB"),
+            ("demuxer-max-back-bytes", "16MiB"),
             ("network-timeout", "20"),
             // Many IPTV panels reject mpv's default user agent.
             ("user-agent", "VLC/3.0.20 LibVLC/3.0.20"),
@@ -234,7 +238,27 @@ impl Mpv {
             // mpv opens its own window, with its on-screen controller and keys.
             set.extend([("input-default-bindings", "yes"), ("input-vo-keyboard", "yes"), ("osc", "yes"), ("title", "${media-title} · Play It Up")]);
         } else {
-            set.extend([("vo", "libmpv"), ("input-default-bindings", "no")]);
+            // Embedded GL mode uses our own controls; skip mpv's built-in Lua scripts and OSD.
+            set.extend([
+                ("vo", "libmpv"),
+                ("input-default-bindings", "no"),
+                ("load-scripts", "no"),
+                ("ytdl", "no"),
+                ("osc", "no"),
+                ("osd-level", "0"),
+            ]);
+            // Built-in Lua script toggles vary slightly by libmpv version; ignore unsupported ones quietly.
+            for opt in [
+                "load-stats-overlay",
+                "load-console",
+                "load-select",
+                "load-positioning",
+                "load-commands",
+                "load-context-menu",
+                "load-auto-profiles",
+            ] {
+                unsafe { (mpv.inner.api.mpv_set_option_string)(handle, cstr(opt).as_ptr(), c"no".as_ptr()) };
+            }
         }
         let extra: Vec<(String, String)> = opts
             .extra_args
@@ -389,13 +413,20 @@ fn is_software_gl(renderer: &str) -> bool {
 }
 
 fn event_loop(weak: std::sync::Weak<Shared>, on_event: impl Fn(Event)) {
+    let mut last_sec: i64 = i64::MIN;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let ev = unsafe { &*(inner.api.mpv_wait_event)(inner.handle, 0.5) };
         match ev.event_id {
             EVENT_SHUTDOWN => return,
-            EVENT_START_FILE => on_event(Event::Loading),
-            EVENT_FILE_LOADED => on_event(Event::Loaded),
+            EVENT_START_FILE => {
+                last_sec = i64::MIN;
+                on_event(Event::Loading);
+            }
+            EVENT_FILE_LOADED => {
+                last_sec = i64::MIN;
+                on_event(Event::Loaded);
+            }
             EVENT_CLIENT_MESSAGE => {
                 let m = unsafe { &*(ev.data as *const RawClientMessage) };
                 if m.num_args > 0 && unsafe { CStr::from_ptr(*m.args) }.to_bytes() == b"playitup-closed" {
@@ -403,6 +434,7 @@ fn event_loop(weak: std::sync::Weak<Shared>, on_event: impl Fn(Event)) {
                 }
             }
             EVENT_END_FILE => {
+                last_sec = i64::MIN;
                 let end = unsafe { &*(ev.data as *const RawEndFile) };
                 if end.reason != END_REASON_EOF && end.reason != END_REASON_ERROR {
                     continue;
@@ -423,7 +455,16 @@ fn event_loop(weak: std::sync::Weak<Shared>, on_event: impl Fn(Event)) {
                 let e = match (name, p.format) {
                     (b"pause", FORMAT_FLAG) => Event::Pause(flag()),
                     (b"paused-for-cache", FORMAT_FLAG) => Event::Buffering(flag()),
-                    (b"time-pos", FORMAT_DOUBLE) => Event::Position(num()),
+                    (b"time-pos", FORMAT_DOUBLE) => {
+                        // Throttle to whole-second transitions here so we don't wake the UI thread 30–60×/s.
+                        let t = num();
+                        let sec = t.floor() as i64;
+                        if sec == last_sec {
+                            continue;
+                        }
+                        last_sec = sec;
+                        Event::Position(t)
+                    }
                     (b"duration", FORMAT_DOUBLE) => Event::Duration(num()),
                     (b"volume", FORMAT_DOUBLE) => Event::Volume(num()),
                     (b"mute", FORMAT_FLAG) => Event::Mute(flag()),
@@ -476,12 +517,13 @@ impl Renderer {
         Arc::ptr_eq(&self.mpv.inner, &mpv.inner)
     }
 
-    /// Render the latest frame at `w`×`h` if needed; returns the texture to show.
-    pub fn render(&mut self, w: u32, h: u32) -> Option<(std::num::NonZeroU32, (u32, u32))> {
+    /// Render the latest frame at `w`×`h` if needed; returns `(texture, size, rendered_frame)`.
+    pub fn render(&mut self, w: u32, h: u32) -> Option<(std::num::NonZeroU32, (u32, u32), bool)> {
         use glow::HasContext;
         let (w, h) = (w.max(2) as i32, h.max(2) as i32);
         let gl = &self.gl;
         let resized = self.size != (w, h);
+        let rendered;
         unsafe {
             let prev_fbo = gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING);
             let prev_tex = gl.get_parameter_i32(glow::TEXTURE_BINDING_2D);
@@ -507,7 +549,8 @@ impl Renderer {
                 self.size = (w, h);
             }
             let flags = (self.mpv.inner.api.mpv_render_context_update)(self.ctx);
-            if resized || flags & RENDER_UPDATE_FRAME != 0 {
+            rendered = resized || flags & RENDER_UPDATE_FRAME != 0;
+            if rendered {
                 let mut fbo = GlFbo { fbo: self.fbo?.0.get() as c_int, w, h, internal_format: 0 };
                 let mut flip: c_int = 0;
                 let mut params = [
@@ -521,7 +564,33 @@ impl Renderer {
             gl.bind_framebuffer(glow::FRAMEBUFFER, std::num::NonZeroU32::new(prev_fbo as u32).map(glow::NativeFramebuffer));
             gl.bind_texture(glow::TEXTURE_2D, std::num::NonZeroU32::new(prev_tex as u32).map(glow::NativeTexture));
         }
-        Some((self.tex?.0, (w as u32, h as u32)))
+        Some((self.tex?.0, (w as u32, h as u32), rendered))
+    }
+
+    pub fn has_buffers(&self) -> bool {
+        self.tex.is_some() || self.fbo.is_some()
+    }
+
+    /// Delete the offscreen video texture and FBO when idle (GL context must be current).
+    pub fn release_buffers(&mut self) {
+        use glow::HasContext;
+        if !self.has_buffers() {
+            return;
+        }
+        unsafe {
+            if let Some(t) = self.tex.take() {
+                self.gl.delete_texture(t);
+            }
+            if let Some(f) = self.fbo.take() {
+                self.gl.delete_framebuffer(f);
+            }
+        }
+        self.size = (0, 0);
+    }
+
+    /// Tell mpv that the rendered frame was presented, keeping frame timing accurate.
+    pub fn report_swap(&self) {
+        unsafe { (self.mpv.inner.api.mpv_render_context_report_swap)(self.ctx) };
     }
 }
 

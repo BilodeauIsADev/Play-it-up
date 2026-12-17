@@ -69,6 +69,9 @@ export component CatList inherits VerticalLayout {
             font-size: 13px;
             single-line: true;
             accessible-label: "Filter categories";
+            init => {
+                self.text = root.data.cat-query;
+            }
             edited => {
                 App.filter-cats(root.page, self.text);
             }
@@ -99,7 +102,8 @@ component ProgramBlock inherits Rectangle {
     in property <Program> p;
     in property <bool> sel;
     border-radius: 10px;
-    clip: true;
+    // Only active programmes have a clipped progress fill; skipping clip on others avoids an offscreen FBO per block.
+    clip: root.p.now;
     background: root.sel ? Theme.ink : root.p.now ? #ffffff24 : Theme.faint;
     if root.p.now: Rectangle {
         x: 0;
@@ -132,8 +136,38 @@ export component GuideRow inherits Hit {
     in property <Item> item;
     in property <bool> sel;
     in property <length> chan-w;
-    private property <[Program]> progs: App.programs(root.item.id, App.epg-epoch, App.clock);
+    private property <[Program]> progs;
+    private property <string> chan-id: root.item.id;
+    private property <int> clock: App.clock;
+    private property <int> reset: App.epg-reset;
+    // Unsubscribe from `App.epg-epoch` once this channel's programmes have arrived.
+    private property <int> poll: (root.chan-id != "" && root.progs.length == 0) ? App.epg-epoch : -1;
     private property <length> tl: self.width - self.chan-w;
+    function apply-progs(p: [Program], force: bool) {
+        if (force || p.length > 0) {
+            root.progs = p;
+        }
+    }
+    function refresh(force: bool) {
+        root.apply-progs(App.programs(root.chan-id, 0, 0), force);
+    }
+    init => {
+        root.refresh(true);
+    }
+    changed chan-id => {
+        root.refresh(true);
+    }
+    changed clock => {
+        root.refresh(true);
+    }
+    changed reset => {
+        root.refresh(true);
+    }
+    changed poll => {
+        if (root.poll >= 0) {
+            root.refresh(false);
+        }
+    }
     label: self.item.title;
     height: 72px;
     Rectangle {

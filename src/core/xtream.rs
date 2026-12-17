@@ -2,18 +2,21 @@
 //! typed, lenient structs so a load doesn't build a whole JSON tree in memory;
 //! the small responses map from `serde_json::Value` because panels are loose with types.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
 use base64::Engine;
-use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::m3u::is_separator;
-use super::model::{Catalog, Category, Channel, EpgEntry, Episode, MovieInfo, Season, SeriesInfo, Source, SourceSpec, StreamKind};
-use super::net::get_json;
+use super::model::{
+    Catalog, CatalogBuilder, Channel, EntryInput, EpgEntry, Episode, MovieInfo, Season, SeriesInfo, Source, SourceSpec, StreamKind,
+    parse_rating_x10, parse_year,
+};
+use super::net::{get_json, get_json_seed};
 use super::url::{normalize_server_url, normalize_url};
 
 struct Creds<'a> {
@@ -45,13 +48,24 @@ fn api_url(c: &Creds, params: &[(&str, &str)]) -> String {
 }
 
 /// GET a panel API URL; login refusals get a message people can act on.
-fn api<T: DeserializeOwned>(url: &str) -> Result<T, String> {
-    get_json(url).map_err(|e| match e.as_str() {
+fn map_login_err(e: String) -> String {
+    match e.as_str() {
         "HTTP 401" | "HTTP 403" | "HTTP 513" => {
             format!("The provider refused the login ({e}). Check the username and password, and that the account is active.")
         }
         _ => e,
-    })
+    }
+}
+
+fn api<T: DeserializeOwned>(url: &str) -> Result<T, String> {
+    get_json(url).map_err(map_login_err)
+}
+
+fn api_seed<S, T>(url: &str, make_seed: impl FnMut() -> S) -> Result<T, String>
+where
+    S: for<'de> DeserializeSeed<'de, Value = T>,
+{
+    get_json_seed(url, make_seed).map_err(map_login_err)
 }
 
 fn stream_url(c: &Creds, segment: &str, id: &str, ext: &str) -> String {
@@ -120,10 +134,6 @@ pub fn parse_xtream_list(data: Value) -> Vec<Value> {
 struct Lax(Option<String>);
 
 impl Lax {
-    fn text(&self) -> Option<String> {
-        self.0.clone().filter(|s| !s.trim().is_empty())
-    }
-
     fn int(&self) -> Option<i64> {
         self.0.as_deref().and_then(parse_int)
     }
@@ -283,7 +293,6 @@ pub struct RawStream {
     series_id: Lax,
     stream_icon: Lax,
     cover: Lax,
-    epg_channel_id: Lax,
     category_id: Lax,
     tv_archive: Lax,
     tv_archive_duration: Lax,
@@ -294,97 +303,151 @@ pub struct RawStream {
     container_extension: Lax,
 }
 
-fn base_channel(src: &Source, id: String, kind: StreamKind, s: &RawStream) -> Channel {
-    Channel {
-        id: format!("{}:{id}", src.id),
-        source_id: src.id.clone(),
-        provider_id: id,
+fn push_raw(builder: &mut CatalogBuilder, kind: StreamKind, s: &RawStream) {
+    let provider_id = match kind {
+        StreamKind::Series => s.series_id.0.as_deref(),
+        _ => s.stream_id.0.as_deref(),
+    };
+    let Some(provider_id) = provider_id else { return };
+    let name = s.name.0.as_deref().unwrap_or("");
+    if is_separator(name) {
+        return;
+    }
+    let logo_raw = match kind {
+        StreamKind::Series => s.cover.0.as_deref(),
+        _ => s.stream_icon.0.as_deref(),
+    };
+    let logo = logo_raw.and_then(normalize_url);
+    let group_id = s.category_id.0.as_deref().filter(|g| !g.trim().is_empty());
+    let catchup_days = if kind == StreamKind::Live && s.tv_archive.int() == Some(1) {
+        s.tv_archive_duration.int()
+    } else {
+        None
+    };
+    let (year, rating_x10, plot, ext) = match kind {
+        StreamKind::Live => (0, 0, None, None),
+        StreamKind::Movie => (
+            s.release_date.0.as_deref().map_or(0, parse_year),
+            s.rating.0.as_deref().map_or(0, parse_rating_x10),
+            s.plot.0.as_deref(),
+            Some(s.container_extension.0.as_deref().filter(|e| !e.trim().is_empty()).unwrap_or("mp4")),
+        ),
+        StreamKind::Series => (
+            s.release_date.0.as_deref().map_or(0, parse_year),
+            s.rating.0.as_deref().map_or(0, parse_rating_x10),
+            s.plot.0.as_deref(),
+            None,
+        ),
+    };
+    builder.push(EntryInput {
+        provider_id,
+        custom_id: None,
         kind,
-        name: s.name.0.clone().unwrap_or_default(),
-        logo: None,
-        group: None,
-        group_id: s.category_id.text(),
-        url: String::new(),
-        epg_channel_id: None,
+        name,
+        logo: logo.as_deref(),
+        group_id,
+        url: "",
+        plot,
         number: s.num.int(),
-        catchup_days: None,
-        rating: None,
-        release_date: None,
-        plot: None,
-        container_extension: None,
-    }
+        catchup_days,
+        year,
+        rating_x10,
+        ext,
+    });
 }
 
-/// Shared tail of live/vod/series mapping: drop separators and duplicates, group names,
-/// category counts. Categories keep the provider's order.
-fn finish(cats: Vec<RawCat>, mut channels: Vec<Channel>) -> Catalog {
-    let cats: Vec<(String, String)> =
-        cats.into_iter().filter_map(|c| Some((c.category_id.0?, c.category_name.0.unwrap_or_default()))).collect();
-    let names: HashMap<&str, &str> = cats.iter().map(|(id, n)| (id.as_str(), n.as_str())).collect();
-    let mut seen = HashSet::new();
-    channels.retain(|c| !is_separator(&c.name) && seen.insert(c.id.clone()));
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for c in &mut channels {
-        if let Some(gid) = &c.group_id {
-            c.group = names.get(gid.as_str()).map(|n| n.to_string());
-            *counts.entry(gid.clone()).or_default() += 1;
+fn raw_cats(cats: Vec<RawCat>) -> Vec<(String, String)> {
+    cats.into_iter().filter_map(|c| Some((c.category_id.0?, c.category_name.0.unwrap_or_default()))).collect()
+}
+
+/// Streams a JSON array or id-keyed object of `RawStream` directly into a compact `Catalog`,
+/// dropping each `RawStream` immediately after writing into the string arena.
+struct CatalogSeed<'a> {
+    source_id: &'a str,
+    kind: StreamKind,
+    cats: &'a [(String, String)],
+}
+
+impl<'de> DeserializeSeed<'de> for CatalogSeed<'_> {
+    type Value = Catalog;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Catalog, D::Error> {
+        struct V<'a> {
+            builder: CatalogBuilder,
+            kind: StreamKind,
+            _m: PhantomData<&'a ()>,
         }
-    }
-    let categories = cats
-        .iter()
-        .map(|(id, name)| Category { id: id.clone(), name: name.clone(), count: counts.get(id).copied().unwrap_or(0) })
-        .collect();
-    Catalog { channels, categories }
-}
-
-pub fn map_live(src: &Source, cats: Vec<RawCat>, streams: Vec<RawStream>) -> Catalog {
-    let channels = streams
-        .iter()
-        .filter_map(|s| {
-            let id = s.stream_id.0.clone()?;
-            let mut ch = base_channel(src, id, StreamKind::Live, s);
-            ch.logo = s.stream_icon.0.as_deref().and_then(normalize_url);
-            ch.epg_channel_id = s.epg_channel_id.text();
-            if s.tv_archive.int() == Some(1) {
-                ch.catchup_days = s.tv_archive_duration.int();
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = Catalog;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a stream list")
             }
-            Some(ch)
-        })
-        .collect();
-    finish(cats, channels)
+            fn visit_seq<A: SeqAccess<'de>>(mut self, mut a: A) -> Result<Catalog, A::Error> {
+                while let Some(Elem(e)) = a.next_element::<Elem<RawStream>>()? {
+                    if let Some(raw) = e {
+                        push_raw(&mut self.builder, self.kind, &raw);
+                    }
+                }
+                Ok(self.builder.finish())
+            }
+            fn visit_map<A: MapAccess<'de>>(mut self, mut a: A) -> Result<Catalog, A::Error> {
+                while let Some((_, Elem(e))) = a.next_entry::<IgnoredAny, Elem<RawStream>>()? {
+                    if let Some(raw) = e {
+                        push_raw(&mut self.builder, self.kind, &raw);
+                    }
+                }
+                Ok(self.builder.finish())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Catalog, E> {
+                Ok(self.builder.finish())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Catalog, E> {
+                Ok(self.builder.finish())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Catalog, E> {
+                Ok(self.builder.finish())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Catalog, E> {
+                Ok(self.builder.finish())
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Catalog, E> {
+                Ok(self.builder.finish())
+            }
+            fn visit_unit<E>(self) -> Result<Catalog, E> {
+                Ok(self.builder.finish())
+            }
+        }
+        let builder = CatalogBuilder::new(self.source_id, self.cats.to_vec());
+        d.deserialize_any(V { builder, kind: self.kind, _m: PhantomData })
+    }
 }
 
+#[cfg(test)]
+pub fn map_live(src: &Source, cats: Vec<RawCat>, streams: Vec<RawStream>) -> Catalog {
+    let mut b = CatalogBuilder::new(&src.id, raw_cats(cats));
+    for s in &streams {
+        push_raw(&mut b, StreamKind::Live, s);
+    }
+    b.finish()
+}
+
+#[cfg(test)]
 pub fn map_vod(src: &Source, cats: Vec<RawCat>, streams: Vec<RawStream>) -> Catalog {
-    let channels = streams
-        .iter()
-        .filter_map(|s| {
-            let id = s.stream_id.0.clone()?;
-            let mut ch = base_channel(src, id, StreamKind::Movie, s);
-            ch.logo = s.stream_icon.0.as_deref().and_then(normalize_url);
-            ch.rating = s.rating.0.clone();
-            ch.release_date = s.release_date.0.clone();
-            ch.plot = s.plot.0.clone();
-            ch.container_extension = Some(s.container_extension.text().unwrap_or_else(|| "mp4".into()));
-            Some(ch)
-        })
-        .collect();
-    finish(cats, channels)
+    let mut b = CatalogBuilder::new(&src.id, raw_cats(cats));
+    for s in &streams {
+        push_raw(&mut b, StreamKind::Movie, s);
+    }
+    b.finish()
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn map_series(src: &Source, cats: Vec<RawCat>, streams: Vec<RawStream>) -> Catalog {
-    let channels = streams
-        .iter()
-        .filter_map(|s| {
-            let id = s.series_id.0.clone()?;
-            let mut ch = base_channel(src, id, StreamKind::Series, s);
-            ch.logo = s.cover.0.as_deref().and_then(normalize_url);
-            ch.rating = s.rating.0.clone();
-            ch.release_date = s.release_date.0.clone();
-            ch.plot = s.plot.0.clone();
-            Some(ch)
-        })
-        .collect();
-    finish(cats, channels)
+    let mut b = CatalogBuilder::new(&src.id, raw_cats(cats));
+    for s in &streams {
+        push_raw(&mut b, StreamKind::Series, s);
+    }
+    b.finish()
 }
 
 pub fn map_series_info(src: &Source, series_id: &str, raw: &Value) -> SeriesInfo {
@@ -531,30 +594,25 @@ pub fn authenticate(src: &Source) -> Result<String, String> {
     Ok(parts.join(" · ") + ".")
 }
 
-/// Categories (optional on some panels: failure → empty) and streams, fetched in parallel.
-fn fetch_pair(src: &Source, cat_action: &str, list_action: &str) -> Result<(Vec<RawCat>, Vec<RawStream>), String> {
+/// Categories first (small), then stream the big list directly into a compact `Catalog`.
+fn fetch_kind(src: &Source, cat_action: &str, list_action: &str, kind: StreamKind) -> Result<Catalog, String> {
     let c = creds(src)?;
-    let (cat_url, list_url) = (api_url(&c, &[("action", cat_action)]), api_url(&c, &[("action", list_action)]));
-    std::thread::scope(|s| {
-        let cats = s.spawn(|| api::<List<RawCat>>(&cat_url).map(|l| l.0).unwrap_or_default());
-        let streams = api::<List<RawStream>>(&list_url)?.0;
-        Ok((cats.join().unwrap_or_default(), streams))
-    })
+    let cat_url = api_url(&c, &[("action", cat_action)]);
+    let list_url = api_url(&c, &[("action", list_action)]);
+    let cats = raw_cats(api::<List<RawCat>>(&cat_url).map(|l| l.0).unwrap_or_default());
+    api_seed(&list_url, || CatalogSeed { source_id: &src.id, kind, cats: &cats })
 }
 
 pub fn fetch_live(src: &Source) -> Result<Catalog, String> {
-    let (cats, streams) = fetch_pair(src, "get_live_categories", "get_live_streams")?;
-    Ok(map_live(src, cats, streams))
+    fetch_kind(src, "get_live_categories", "get_live_streams", StreamKind::Live)
 }
 
 pub fn fetch_vod(src: &Source) -> Result<Catalog, String> {
-    let (cats, streams) = fetch_pair(src, "get_vod_categories", "get_vod_streams")?;
-    Ok(map_vod(src, cats, streams))
+    fetch_kind(src, "get_vod_categories", "get_vod_streams", StreamKind::Movie)
 }
 
 pub fn fetch_series(src: &Source) -> Result<Catalog, String> {
-    let (cats, streams) = fetch_pair(src, "get_series_categories", "get_series")?;
-    Ok(map_series(src, cats, streams))
+    fetch_kind(src, "get_series_categories", "get_series", StreamKind::Series)
 }
 
 pub fn fetch_series_info(src: &Source, series_id: &str) -> Result<SeriesInfo, String> {
@@ -619,15 +677,15 @@ mod tests {
             "e": 5
         });
         let cat = map_live(&src(), list(cats), list(streams));
-        assert_eq!(cat.channels.len(), 1);
-        let ch = &cat.channels[0];
+        assert_eq!(cat.len(), 1);
+        let ch = cat.get(0).unwrap().to_channel();
         assert_eq!(ch.id, "s:10");
         assert_eq!(ch.number, Some(3));
         assert_eq!(ch.group.as_deref(), Some("US | News"));
         assert_eq!(ch.catchup_days, Some(7));
         assert_eq!(ch.logo, None);
         assert_eq!(ch.url, "");
-        assert_eq!(play_url(&src(), ch).unwrap(), "http://host:8080/live/u%20ser/p%26w/10.m3u8");
+        assert_eq!(play_url(&src(), &ch).unwrap(), "http://host:8080/live/u%20ser/p%26w/10.m3u8");
         // Provider order, not alphabetical.
         assert_eq!(cat.categories[0].name, "US | News");
         assert_eq!(cat.categories[0].count, 1);
@@ -637,8 +695,9 @@ mod tests {
     #[test]
     fn maps_vod() {
         let cat = map_vod(&src(), Vec::new(), list(json!([{"name": "M", "stream_id": 5, "rating": 7.5, "container_extension": "mkv"}])));
-        assert_eq!(play_url(&src(), &cat.channels[0]).unwrap(), "http://host:8080/movie/u%20ser/p%26w/5.mkv");
-        assert_eq!(cat.channels[0].rating.as_deref(), Some("7.5"));
+        let ch = cat.get(0).unwrap().to_channel();
+        assert_eq!(play_url(&src(), &ch).unwrap(), "http://host:8080/movie/u%20ser/p%26w/5.mkv");
+        assert_eq!(ch.rating.as_deref(), Some("7.5"));
         assert!(cat.categories.is_empty());
         let info = map_vod_info(&json!({"info": {"plot": " Heist ", "movie_image": "i.example/p.jpg", "duration_secs": "5400", "cast": ""}}));
         assert_eq!((info.plot.as_deref(), info.duration_secs, info.cast), (Some("Heist"), Some(5400), None));

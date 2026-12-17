@@ -226,52 +226,38 @@ export component AppWindow inherits Window {
         }
         Rectangle {
             visible: !root.full-player;
-            home := HomePage {
-                visible: App.page == Page.home;
-            }
+            // Only mount the active page so hidden pages release GPU textures, FBOs, and layouts.
+            if App.page == Page.home: HomePage { }
 
-            LivePage {
-                visible: App.page == Page.live;
-            }
+            if App.page == Page.live: LivePage { }
 
-            BrowsePage {
-                visible: App.page == Page.movies;
+            if App.page == Page.movies: BrowsePage {
                 data: App.movies;
                 hero: App.movies-hero;
                 page: Page.movies;
                 noun: "Movies";
             }
 
-            BrowsePage {
-                visible: App.page == Page.shows;
+            if App.page == Page.shows: BrowsePage {
                 data: App.shows;
                 hero: App.shows-hero;
                 page: Page.shows;
                 noun: "TV shows";
             }
 
-            fav := FavoritesPage {
-                visible: App.page == Page.favorites;
+            if App.page == Page.favorites: FavoritesPage { }
+
+            if App.page == Page.search: SearchPage {
+                active: !root.full-player;
             }
 
-            search := SearchPage {
-                visible: App.page == Page.search;
-                active: App.page == Page.search && !root.full-player;
-            }
-
-            settings := SettingsPage {
-                visible: App.page == Page.settings;
-            }
+            if App.page == Page.settings: SettingsPage { }
 
             if App.series.open: SeriesPage { }
             if App.movie.open: MoviePage { }
             TopBar {
                 y: 0;
-                solid: App.series.open || App.movie.open ? App.overlay-scrolled
-                    : App.page == Page.home ? home.scrolled
-                    : App.page == Page.favorites ? fav.scrolled
-                    : App.page == Page.search ? search.scrolled
-                    : App.page == Page.settings ? settings.scrolled : false;
+                solid: App.series.open || App.movie.open ? App.overlay-scrolled : App.page-scrolled;
             }
 
             // Background work (catalog loads, refreshes) shows here so it is never silent.

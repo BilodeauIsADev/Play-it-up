@@ -1,5 +1,5 @@
 import { Theme, Icons } from "theme.slint";
-import { Prefs, SourceRow, Opt } from "state.slint";
+import { App, Prefs, SourceRow, Opt } from "state.slint";
 import { Btn, Field, Hit, Segmented, Slider, Bar, RoundBtn } from "kit.slint";
 
 component Card inherits Rectangle {
@@ -233,8 +233,10 @@ component Chips inherits Rectangle {
 }
 
 export component SettingsPage inherits Rectangle {
-    out property <bool> scrolled: flick.content-y < -8px;
     private property <bool> adding <=> Prefs.adding;
+    init => {
+        App.page-scrolled = false;
+    }
     changed adding => {
         if (self.adding) {
             // The form sits in the first card: bring it into view.
@@ -255,6 +257,9 @@ export component SettingsPage inherits Rectangle {
         x: 0;
         y: 0;
         content-height: col.preferred-height;
+        changed content-y => {
+            App.page-scrolled = self.content-y < -8px;
+        }
         col := VerticalLayout {
             width: root.width;
             padding-top: 104px;
