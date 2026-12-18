@@ -35,6 +35,28 @@ component Label inherits Text {
     font-weight: 600;
 }
 
+component Hint inherits Text {
+    color: Theme.ink3;
+    font-size: 13px;
+    wrap: word-wrap;
+}
+
+component Setting inherits VerticalLayout {
+    in property <string> label;
+    in property <string> hint;
+    spacing: 8px;
+    alignment: start;
+    Label {
+        text: root.label;
+    }
+
+    @children
+
+    if root.hint != "": Hint {
+        text: root.hint;
+    }
+}
+
 component SmallBtn inherits Btn {
     height: 34px;
     primary: false;
@@ -234,8 +256,26 @@ component Chips inherits Rectangle {
 
 export component SettingsPage inherits Rectangle {
     private property <bool> adding <=> Prefs.adding;
+    private property <bool> confirm-history;
+    private property <bool> confirm-reset;
+    // Exact half-column width inside a Card (padding 28px each side, 24px gutter).
+    private property <length> half-w: (min(900px, root.width - 2 * Theme.margin) - 56px - 24px) / 2;
     init => {
         App.page-scrolled = false;
+    }
+    Timer {
+        interval: 4s;
+        running: root.confirm-history;
+        triggered => {
+            root.confirm-history = false;
+        }
+    }
+    Timer {
+        interval: 4s;
+        running: root.confirm-reset;
+        triggered => {
+            root.confirm-reset = false;
+        }
     }
     changed adding => {
         if (self.adding) {
@@ -278,7 +318,7 @@ export component SettingsPage inherits Rectangle {
                 }
 
                 Text {
-                    text: "Sources, playback, filters and updates.";
+                    text: "Sources, playback, interface, filters and updates.";
                     color: Theme.ink3;
                     font-size: 15px;
                 }
@@ -410,6 +450,238 @@ export component SettingsPage inherits Rectangle {
             }
 
             Card {
+                title: "Playback";
+                text: "Subtitles, preferred languages, volume and how movies and shows play.";
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Closed captions & subtitles";
+                        hint: Prefs.subtitles == 0
+                            ? "Off by default on every stream. Toggle anytime from the CC button or press C."
+                            : "Automatically picks the stream default or your preferred subtitle language.";
+                        Segmented {
+                            options: ["Off", "Auto"];
+                            selected: Prefs.subtitles;
+                            picked(i) => {
+                                Prefs.set-subtitles(i);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Subtitle size";
+                        hint: "Scales closed captions and text subtitles.";
+                        Segmented {
+                            options: ["Small", "Normal", "Large", "Extra large"];
+                            selected: Prefs.subtitle-size;
+                            picked(i) => {
+                                Prefs.set-subtitle-size(i);
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 24px;
+                        Field {
+                            width: root.half-w;
+                            label: "Preferred audio language";
+                            placeholder: "Stream default (e.g. en, fr)";
+                            text <=> Prefs.audio-lang;
+                            done(t) => {
+                                Prefs.set-audio-lang(t);
+                            }
+                            accepted(t) => {
+                                Prefs.set-audio-lang(t);
+                            }
+                        }
+
+                        Field {
+                            width: root.half-w;
+                            label: "Preferred subtitle language";
+                            placeholder: "Stream default (e.g. en, fr)";
+                            text <=> Prefs.sub-lang;
+                            done(t) => {
+                                Prefs.set-sub-lang(t);
+                            }
+                            accepted(t) => {
+                                Prefs.set-sub-lang(t);
+                            }
+                        }
+                    }
+
+                    Hint {
+                        text: "Comma-separated language codes in priority order. Leave empty to use the stream default.";
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Default volume · " + Prefs.volume;
+                        Slider {
+                            width: min(280px, root.half-w);
+                            label: "Default volume";
+                            value: Prefs.volume;
+                            committed(v) => {
+                                Prefs.set-volume(round(v));
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Remember volume";
+                        hint: "Save volume changes made in the player for next time.";
+                        Segmented {
+                            options: ["On", "Off"];
+                            selected: Prefs.remember-volume ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-remember-volume(i == 0);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Start in full screen";
+                        hint: "Open the player in full screen when starting a stream.";
+                        Segmented {
+                            options: ["On", "Off"];
+                            selected: Prefs.start-fullscreen ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-start-fullscreen(i == 0);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Seek step";
+                        hint: "Skip distance for arrow keys and rewind/forward buttons.";
+                        Segmented {
+                            options: ["5s", "10s", "15s", "30s"];
+                            selected: Prefs.seek-step;
+                            picked(i) => {
+                                Prefs.set-seek-step(i);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Resume playback";
+                        hint: "Pick up movies and episodes where you left off.";
+                        Segmented {
+                            options: ["On", "Off"];
+                            selected: Prefs.resume-playback ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-resume-playback(i == 0);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Auto-play next episode";
+                        hint: "Automatically start the next episode when one finishes.";
+                        Segmented {
+                            options: ["On", "Off"];
+                            selected: Prefs.autoplay-next ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-autoplay-next(i == 0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
+                title: "Interface";
+                text: "Startup page, Live TV layout, clock and how titles appear.";
+
+                Setting {
+                    label: "Start page";
+                    hint: "Page opened when Play It Up launches (when at least one source is configured).";
+                    Segmented {
+                        options: ["Home", "Live TV", "Movies", "TV Shows", "Favorites"];
+                        selected: Prefs.start-page;
+                        picked(i) => {
+                            Prefs.set-start-page(i);
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Live TV layout";
+                        Segmented {
+                            options: ["Guide", "Channel cards"];
+                            selected: Prefs.default-live-grid ? 1 : 0;
+                            picked(i) => {
+                                Prefs.set-default-live-grid(i == 1);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Default sort order";
+                        Segmented {
+                            options: ["Provider", "A–Z", "Z–A"];
+                            selected: Prefs.default-sort;
+                            picked(i) => {
+                                Prefs.set-default-sort(i);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Clock format";
+                        hint: "Used in the Live TV guide and programme times.";
+                        Segmented {
+                            options: ["24-hour", "12-hour"];
+                            selected: Prefs.clock-24h ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-clock-24h(i == 0);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Clean up titles";
+                        hint: "Hide provider prefixes and tags like \"EN -\" or \"[MULTI-SUB]\" on cards.";
+                        Segmented {
+                            options: ["On", "Off"];
+                            selected: Prefs.clean-titles ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-clean-titles(i == 0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Card {
                 title: "Player";
                 VerticalLayout {
                     spacing: 8px;
@@ -438,11 +710,9 @@ export component SettingsPage inherits Rectangle {
                         horizontal-stretch: 1;
                         label: "Custom libmpv file (optional)";
                         placeholder: "Leave empty to use the bundled or system libmpv";
-                        text: Prefs.libmpv-path;
+                        text <=> Prefs.libmpv-path;
                         done(t) => {
-                            if (t != Prefs.libmpv-path) {
-                                Prefs.set-libmpv-path(t);
-                            }
+                            Prefs.set-libmpv-path(t);
                         }
                         accepted(t) => {
                             Prefs.set-libmpv-path(t);
@@ -474,12 +744,9 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
-                VerticalLayout {
-                    spacing: 8px;
-                    Label {
-                        text: "Video";
-                    }
-
+                Setting {
+                    label: "Video";
+                    hint: Prefs.own-window ? "mpv opens its own window with its own controls. Use it if video doesn't show inside the app." : "Video plays inside Play It Up.";
                     Segmented {
                         options: ["In the app", "Separate mpv window"];
                         selected: Prefs.own-window ? 1 : 0;
@@ -487,58 +754,84 @@ export component SettingsPage inherits Rectangle {
                             Prefs.set-own-window(i == 1);
                         }
                     }
+                }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Video fit";
+                        hint: "Fit keeps the full picture; Fill zooms to remove black bars.";
+                        Segmented {
+                            options: ["Fit", "Fill", "Stretch"];
+                            selected: Prefs.video-fit;
+                            picked(i) => {
+                                Prefs.set-video-fit(i);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Hardware decoding";
+                        Segmented {
+                            options: ["Auto", "On", "Off"];
+                            selected: Prefs.hwdec;
+                            picked(i) => {
+                                Prefs.set-hwdec(i);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Deinterlacing";
+                        hint: "Smooths interlaced broadcast TV streams (1080i / 576i).";
+                        Segmented {
+                            options: ["Auto", "On", "Off"];
+                            selected: Prefs.deinterlace;
+                            picked(i) => {
+                                Prefs.set-deinterlace(i);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Network cache";
+                        hint: "Larger buffers smooth unstable streams at the cost of slower zapping.";
+                        Segmented {
+                            options: ["Off", "5s", "10s", "20s", "30s"];
+                            selected: Prefs.cache-mode;
+                            picked(i) => {
+                                Prefs.set-cache-mode(i);
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    spacing: 8px;
+                    Field {
+                        label: "Extra mpv options (optional)";
+                        placeholder: "e.g. --audio-channels=stereo --video-sync=display-resample";
+                        text <=> Prefs.extra-args;
+                        done(t) => {
+                            Prefs.set-extra-args(t);
+                        }
+                        accepted(t) => {
+                            Prefs.set-extra-args(t);
+                        }
+                    }
 
                     Text {
-                        text: Prefs.own-window ? "mpv opens its own window with its own controls. Use it if video doesn't show inside the app." : "Video plays inside Play It Up.";
-                        color: Theme.ink3;
+                        text: Prefs.extra-args-note != "" ? Prefs.extra-args-note : "Space-separated mpv flags passed at startup. Applied immediately when idle.";
+                        color: Prefs.extra-args-note != "" ? #ffd60a : Theme.ink3;
                         font-size: 13px;
                         wrap: word-wrap;
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 8px;
-                    Label {
-                        text: "Hardware decoding";
-                    }
-
-                    Segmented {
-                        options: ["Auto", "On", "Off"];
-                        selected: Prefs.hwdec;
-                        picked(i) => {
-                            Prefs.set-hwdec(i);
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 8px;
-                    Label {
-                        text: "Network cache";
-                    }
-
-                    Segmented {
-                        options: ["On", "Off"];
-                        selected: Prefs.cache ? 0 : 1;
-                        picked(i) => {
-                            Prefs.set-cache(i == 0);
-                        }
-                    }
-                }
-
-                VerticalLayout {
-                    spacing: 10px;
-                    Label {
-                        text: "Default volume · " + Prefs.volume;
-                    }
-
-                    Slider {
-                        width: 280px;
-                        label: "Default volume";
-                        value: Prefs.volume;
-                        committed(v) => {
-                            Prefs.set-volume(round(v));
-                        }
                     }
                 }
             }
@@ -630,6 +923,17 @@ export component SettingsPage inherits Rectangle {
                     }
                 }
 
+                if Prefs.update.state != 5: Setting {
+                    label: "Check on startup";
+                    Segmented {
+                        options: ["On", "Off"];
+                        selected: Prefs.auto-update-check ? 0 : 1;
+                        picked(i) => {
+                            Prefs.set-auto-update-check(i == 0);
+                        }
+                    }
+                }
+
                 if Prefs.update.notes != "": Text {
                     text: Prefs.update.notes;
                     color: Theme.ink3;
@@ -641,8 +945,50 @@ export component SettingsPage inherits Rectangle {
             }
 
             Card {
-                title: "Privacy";
+                title: "Privacy & data";
                 text: "Play It Up has no accounts, analytics or telemetry. Your sources, favorites and history stay on this computer; it only talks to your providers, the image hosts they point to, and GitHub when you check for updates.";
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    SmallBtn {
+                        text: root.confirm-history ? "Confirm clear history" : "Clear watch history";
+                        danger: root.confirm-history;
+                        height: 38px;
+                        clicked => {
+                            if (root.confirm-history) {
+                                Prefs.clear-history();
+                            }
+                            root.confirm-history = !root.confirm-history;
+                        }
+                    }
+
+                    SmallBtn {
+                        text: "Clear cached data";
+                        height: 38px;
+                        clicked => {
+                            Prefs.clear-cache();
+                        }
+                    }
+
+                    SmallBtn {
+                        text: root.confirm-reset ? "Confirm reset" : "Reset preferences";
+                        danger: root.confirm-reset;
+                        height: 38px;
+                        clicked => {
+                            if (root.confirm-reset) {
+                                Prefs.reset-preferences();
+                            }
+                            root.confirm-reset = !root.confirm-reset;
+                        }
+                    }
+                }
+
+                if Prefs.data-status != "": Text {
+                    text: Prefs.data-status;
+                    color: #30d158;
+                    font-size: 13px;
+                    wrap: word-wrap;
+                }
             }
         }
     }

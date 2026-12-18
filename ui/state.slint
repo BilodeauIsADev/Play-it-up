@@ -227,6 +227,7 @@ export global Player {
     in property <bool> episodes;
     in property <bool> has-prev;
     in property <bool> has-next;
+    in property <int> seek-step: 10;
 
     callback toggle();
     callback stop();
@@ -235,6 +236,7 @@ export global Player {
     callback seek-by(float);
     callback set-volume(float);
     callback toggle-mute();
+    callback toggle-subs();
     callback set-fullscreen(bool);
     callback minimize();
     callback expand();
@@ -279,11 +281,43 @@ export global Prefs {
     in property <bool> libmpv-ok;
     in property <string> libmpv-status;
     in property <string> libmpv-help;
-    in property <int> hwdec;
-    in property <bool> cache: true;
+    // Playback
+    // 0 Off, 1 Auto
+    in property <int> subtitles;
+    // 0 Small, 1 Normal, 2 Large, 3 Extra large
+    in property <int> subtitle-size: 1;
+    in-out property <string> audio-lang;
+    in-out property <string> sub-lang;
     in property <int> volume: 80;
-    in property <string> libmpv-path;
+    in property <bool> remember-volume;
+    in property <bool> start-fullscreen;
+    // 0 5s, 1 10s, 2 15s, 3 30s
+    in property <int> seek-step: 1;
+    in property <bool> resume-playback: true;
+    in property <bool> autoplay-next: true;
+    // Interface
+    // 0 Home, 1 Live TV, 2 Movies, 3 TV Shows, 4 Favorites
+    in property <int> start-page;
+    in property <bool> default-live-grid;
+    // 0 Provider, 1 A–Z, 2 Z–A
+    in property <int> default-sort;
+    in property <bool> clock-24h: true;
+    in property <bool> clean-titles: true;
+    // Player engine
+    in property <int> hwdec;
+    // 0 Auto, 1 On, 2 Off
+    in property <int> deinterlace;
+    // 0 Fit, 1 Fill, 2 Stretch
+    in property <int> video-fit;
+    // 0 Off, 1 5s, 2 10s, 3 20s, 4 30s
+    in property <int> cache-mode: 2;
+    in-out property <string> libmpv-path;
     in property <bool> own-window;
+    in-out property <string> extra-args;
+    in property <string> extra-args-note;
+    // Updates & data
+    in property <bool> auto-update-check: true;
+    in property <string> data-status;
     in property <[Opt]> countries;
     in property <[Opt]> languages;
     in property <string> filter-summary;
@@ -306,11 +340,32 @@ export global Prefs {
     callback refresh-source(string);
     callback remove-source(string);
     callback set-password(string, string);
-    callback set-hwdec(int);
-    callback set-cache(bool);
+    callback set-subtitles(int);
+    callback set-subtitle-size(int);
+    callback set-audio-lang(string);
+    callback set-sub-lang(string);
     callback set-volume(int);
+    callback set-remember-volume(bool);
+    callback set-start-fullscreen(bool);
+    callback set-seek-step(int);
+    callback set-resume-playback(bool);
+    callback set-autoplay-next(bool);
+    callback set-start-page(int);
+    callback set-default-live-grid(bool);
+    callback set-default-sort(int);
+    callback set-clock-24h(bool);
+    callback set-clean-titles(bool);
+    callback set-hwdec(int);
+    callback set-deinterlace(int);
+    callback set-video-fit(int);
+    callback set-cache-mode(int);
     callback set-libmpv-path(string);
     callback set-own-window(bool);
+    callback set-extra-args(string);
+    callback set-auto-update-check(bool);
+    callback clear-history();
+    callback clear-cache();
+    callback reset-preferences();
     callback browse-libmpv();
     callback reprobe();
     callback toggle-country(string);

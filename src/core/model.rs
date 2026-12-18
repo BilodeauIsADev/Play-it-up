@@ -913,18 +913,125 @@ pub enum Hwdec {
     No,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SubtitleMode {
+    /// Closed captions and subtitles stay off when a stream starts.
+    #[default]
+    Off,
+    /// Auto-select the stream default or preferred subtitle language.
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SubtitleSize {
+    Small,
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Deinterlace {
+    #[default]
+    Auto,
+    Yes,
+    No,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum VideoFit {
+    #[default]
+    Fit,
+    Fill,
+    Stretch,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum StartPage {
+    #[default]
+    Home,
+    Live,
+    Movies,
+    Shows,
+    Favorites,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SortOrder {
+    #[default]
+    Provider,
+    Asc,
+    Desc,
+}
+
+impl SortOrder {
+    pub fn to_i32(self) -> i32 {
+        match self {
+            SortOrder::Provider => 0,
+            SortOrder::Asc => 1,
+            SortOrder::Desc => 2,
+        }
+    }
+
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => SortOrder::Asc,
+            2 => SortOrder::Desc,
+            _ => SortOrder::Provider,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub hardware_decoding: Hwdec,
+    pub deinterlace: Deinterlace,
+    pub video_fit: VideoFit,
     pub default_volume: u8,
+    /// Persist volume adjustments made in the player back to `default_volume`.
+    pub remember_volume: bool,
+    /// Closed captions / subtitles on stream start.
+    pub subtitles: SubtitleMode,
+    pub subtitle_size: SubtitleSize,
+    /// Preferred audio track language codes (e.g. "en, fr"). Empty = stream default.
+    pub audio_lang: String,
+    /// Preferred subtitle track language codes (e.g. "en, fr"). Empty = stream default.
+    pub sub_lang: String,
+    /// Open the player in full screen when starting playback.
+    pub start_fullscreen: bool,
+    /// Seconds to jump on skip buttons and arrow keys.
+    pub seek_secs: u16,
+    /// Pick up movies and episodes from their saved position.
+    pub resume_playback: bool,
+    /// Automatically start the next episode when one finishes.
+    pub autoplay_next: bool,
     /// Network cache on (`--cache=yes`) or off.
     pub cache: bool,
+    /// Seconds of stream to buffer when `cache` is on.
+    pub cache_secs: u16,
     /// Custom libmpv location (file). None = bundled, then system.
     pub libmpv_path: Option<String>,
     /// Play in mpv's own window (with its own controls) instead of inside the app.
     pub own_window: bool,
     pub extra_args: Vec<String>,
+    pub start_page: StartPage,
+    /// Open Live TV as channel cards instead of the programme guide.
+    pub default_live_grid: bool,
+    pub default_sort: SortOrder,
+    /// 24-hour clock in the guide and programme times (false = 12-hour AM/PM).
+    pub clock_24h: bool,
+    /// Strip provider prefixes/tags like "EN -" and "(4K)" from titles.
+    pub clean_titles: bool,
+    /// Check GitHub Releases automatically on startup.
+    pub auto_update_check: bool,
     pub country_filter: Vec<String>,
     pub language_filter: Vec<String>,
 }
@@ -933,14 +1040,48 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             hardware_decoding: Hwdec::Auto,
+            deinterlace: Deinterlace::Auto,
+            video_fit: VideoFit::Fit,
             default_volume: 80,
+            remember_volume: false,
+            subtitles: SubtitleMode::Off,
+            subtitle_size: SubtitleSize::Normal,
+            audio_lang: String::new(),
+            sub_lang: String::new(),
+            start_fullscreen: false,
+            seek_secs: 10,
+            resume_playback: true,
+            autoplay_next: true,
             cache: true,
+            cache_secs: 10,
             libmpv_path: None,
             own_window: false,
             extra_args: Vec::new(),
+            start_page: StartPage::Home,
+            default_live_grid: false,
+            default_sort: SortOrder::Provider,
+            clock_24h: true,
+            clean_titles: true,
+            auto_update_check: true,
             country_filter: Vec::new(),
             language_filter: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    /// Reset playback, interface, player and update preferences while keeping
+    /// filters and any custom libmpv path intact.
+    pub fn reset_preferences(&mut self) {
+        let keep_libmpv = self.libmpv_path.clone();
+        let keep_countries = std::mem::take(&mut self.country_filter);
+        let keep_languages = std::mem::take(&mut self.language_filter);
+        *self = Settings {
+            libmpv_path: keep_libmpv,
+            country_filter: keep_countries,
+            language_filter: keep_languages,
+            ..Settings::default()
+        };
     }
 }
 
@@ -1033,5 +1174,50 @@ mod tests {
         // Corrupt magic or truncated bytes must fail cleanly, never panic.
         assert!(Catalog::read_binary(&b"BADMAGIC"[..]).is_none());
         assert!(Catalog::read_binary(&buf[..buf.len() / 2]).is_none());
+    }
+
+    #[test]
+    fn settings_defaults_backcompat_and_reset() {
+        // An older state.json missing the new fields must load cleanly with closed captions off by default.
+        let old: Settings = serde_json::from_str(r#"{"hardwareDecoding":"yes","defaultVolume":65,"cache":true}"#).unwrap();
+        assert_eq!(old.hardware_decoding, Hwdec::Yes);
+        assert_eq!(old.default_volume, 65);
+        assert_eq!(old.subtitles, SubtitleMode::Off);
+        assert_eq!(old.subtitle_size, SubtitleSize::Normal);
+        assert_eq!(old.deinterlace, Deinterlace::Auto);
+        assert_eq!(old.video_fit, VideoFit::Fit);
+        assert_eq!(old.seek_secs, 10);
+        assert_eq!(old.cache_secs, 10);
+        assert!(old.resume_playback);
+        assert!(old.autoplay_next);
+        assert!(old.clock_24h);
+        assert!(old.clean_titles);
+        assert!(old.auto_update_check);
+
+        // Resetting preferences keeps filters and any custom libmpv path.
+        let mut s = Settings {
+            subtitles: SubtitleMode::Auto,
+            subtitle_size: SubtitleSize::ExtraLarge,
+            audio_lang: "fr".into(),
+            start_fullscreen: true,
+            seek_secs: 30,
+            clock_24h: false,
+            clean_titles: false,
+            libmpv_path: Some("/opt/libmpv.so".into()),
+            country_filter: vec!["US".into()],
+            language_filter: vec!["EN".into()],
+            ..Settings::default()
+        };
+        s.reset_preferences();
+        assert_eq!(s.subtitles, SubtitleMode::Off);
+        assert_eq!(s.subtitle_size, SubtitleSize::Normal);
+        assert_eq!(s.audio_lang, "");
+        assert!(!s.start_fullscreen);
+        assert_eq!(s.seek_secs, 10);
+        assert!(s.clock_24h);
+        assert!(s.clean_titles);
+        assert_eq!(s.libmpv_path.as_deref(), Some("/opt/libmpv.so"));
+        assert_eq!(s.country_filter, ["US"]);
+        assert_eq!(s.language_filter, ["EN"]);
     }
 }

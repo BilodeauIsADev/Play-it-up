@@ -457,12 +457,12 @@ export component PlayerPage inherits Rectangle {
                             tip-above: true;
                             icon: Player.live ? Icons.prev : Icons.rewind;
                             icon-size: 24px;
-                            label: Player.live ? "Previous channel" : "Back 10 seconds";
+                            label: Player.live ? "Previous channel" : "Back " + Player.seek-step + " seconds";
                             clicked => {
                                 if (Player.live) {
                                     Player.step(-1);
                                 } else {
-                                    Player.seek-by(-10);
+                                    Player.seek-by(-Player.seek-step);
                                 }
                             }
                         }
@@ -488,12 +488,12 @@ export component PlayerPage inherits Rectangle {
                             tip-above: true;
                             icon: Player.live ? Icons.next : Icons.forward;
                             icon-size: 24px;
-                            label: Player.live ? "Next channel" : "Forward 10 seconds";
+                            label: Player.live ? "Next channel" : "Forward " + Player.seek-step + " seconds";
                             clicked => {
                                 if (Player.live) {
                                     Player.step(1);
                                 } else {
-                                    Player.seek-by(10);
+                                    Player.seek-by(Player.seek-step);
                                 }
                             }
                         }

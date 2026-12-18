@@ -427,6 +427,14 @@ impl Store {
         self.save(&g);
     }
 
+    /// Clear Continue Watching and all saved playback positions.
+    pub fn clear_history(&self) {
+        let mut g = self.lock();
+        g.state.recent.clear();
+        g.state.progress.clear();
+        self.save(&g);
+    }
+
     // ---------- Catalog caches ----------
 
     fn cache_path(&self, source_id: &str, kind: StreamKind) -> PathBuf {
@@ -471,6 +479,12 @@ impl Store {
             self.clear_catalog_cache(source_id, kind);
         }
     }
+
+    pub fn clear_all_caches(&self) {
+        for id in self.sources().into_iter().map(|s| s.id) {
+            self.clear_source_caches(&id);
+        }
+    }
 }
 
 /// Electron store (`playitup.json`): sources, favorites, settings. Encrypted
@@ -505,6 +519,7 @@ fn import_legacy(bytes: &[u8], dir: &Path) -> State {
         extra_args: strings("extraArgs"),
         country_filter: strings("countryFilter"),
         language_filter: strings("languageFilter"),
+        ..d
     };
     // 0.3.x kept the watch history in localStorage, not in playitup.json.
     let recent = super::local_storage::read(&dir.join("Local Storage").join("leveldb"), "play-it-up-recent-channels")
@@ -568,6 +583,33 @@ mod tests {
         assert!(again.password_in_file(&src.id));
         let third = Store::open_at(dir.join("data"), dir.join("cache"), false);
         assert_eq!(third.progress()["m"], p);
+
+        third.push_recent(Channel {
+            id: "m".into(),
+            source_id: src.id.clone(),
+            provider_id: "1".into(),
+            kind: StreamKind::Movie,
+            name: "Movie".into(),
+            logo: None,
+            group: None,
+            group_id: None,
+            url: String::new(),
+            epg_channel_id: None,
+            number: None,
+            catchup_days: None,
+            rating: None,
+            release_date: None,
+            plot: None,
+            container_extension: None,
+        });
+        assert!(!third.recent().is_empty());
+        third.clear_history();
+        assert!(third.recent().is_empty());
+        assert!(third.progress().is_empty());
+        let fourth = Store::open_at(dir.join("data"), dir.join("cache"), false);
+        assert!(fourth.recent().is_empty());
+        assert!(fourth.progress().is_empty());
+        assert_eq!(fourth.favorites(), ["b"]);
 
         again.remove_source(&src.id);
         assert!(again.sources().is_empty());

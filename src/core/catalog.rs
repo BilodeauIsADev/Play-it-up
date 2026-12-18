@@ -129,6 +129,13 @@ impl Catalogs {
         epg.shrink_to(0);
     }
 
+    /// Drops all cached catalogs (memory and disk) and EPG entries.
+    pub fn clear_all(&self) {
+        self.mem.lock().unwrap().clear();
+        self.clear_epg();
+        self.store.clear_all_caches();
+    }
+
     pub fn test_source(&self, source_id: &str) -> Result<String, String> {
         let src = self.store.source(source_id).ok_or("Source not found")?;
         match &src.spec {

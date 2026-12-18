@@ -3,7 +3,7 @@
 
 pub mod mpv;
 
-use crate::core::model::{Hwdec, Settings};
+use crate::core::model::{Deinterlace, Hwdec, Settings, SubtitleMode, SubtitleSize, VideoFit};
 use crate::{AppWindow, Item, Player as PlayerUi, Track};
 use slint::{ComponentHandle, GraphicsAPI, RenderingState};
 use std::cell::RefCell;
@@ -19,6 +19,38 @@ fn hwdec(h: Hwdec) -> &'static str {
         Hwdec::Auto => "auto-copy-safe",
         Hwdec::Yes => "auto-safe",
         Hwdec::No => "no",
+    }
+}
+
+fn deinterlace(d: Deinterlace) -> &'static str {
+    match d {
+        Deinterlace::Auto => "auto",
+        Deinterlace::Yes => "yes",
+        Deinterlace::No => "no",
+    }
+}
+
+fn video_fit(v: VideoFit) -> (bool, &'static str) {
+    match v {
+        VideoFit::Fit => (true, "0.0"),
+        VideoFit::Fill => (true, "1.0"),
+        VideoFit::Stretch => (false, "0.0"),
+    }
+}
+
+fn sid(m: SubtitleMode) -> &'static str {
+    match m {
+        SubtitleMode::Off => "no",
+        SubtitleMode::Auto => "auto",
+    }
+}
+
+fn sub_scale(s: SubtitleSize) -> &'static str {
+    match s {
+        SubtitleSize::Small => "0.75",
+        SubtitleSize::Normal => "1.0",
+        SubtitleSize::Large => "1.3",
+        SubtitleSize::ExtraLarge => "1.65",
     }
 }
 
@@ -81,16 +113,29 @@ impl Player {
 
     /// Start mpv with the saved settings, replacing a running one; `on_event` runs on mpv's thread.
     pub fn start(&self, s: &Settings, on_event: impl Fn(Event) + Send + 'static) {
+        let (keepaspect, panscan) = video_fit(s.video_fit);
+        let alang = mpv::expand_lang_list(&s.audio_lang);
+        let slang = mpv::expand_lang_list(&s.sub_lang);
         let opts = mpv::Options {
             own_window: s.own_window,
+            fullscreen: s.start_fullscreen,
             hwdec: hwdec(s.hardware_decoding),
+            deinterlace: deinterlace(s.deinterlace),
+            keepaspect,
+            panscan,
             cache: s.cache,
+            cache_secs: s.cache_secs,
             volume: s.default_volume,
+            sid: sid(s.subtitles),
+            sub_scale: sub_scale(s.subtitle_size),
+            alang: &alang,
+            slang: &slang,
             extra_args: &s.extra_args,
         };
         let mut i = self.inner.borrow_mut();
         // The old renderer goes in the next render pass, where its GL context is current.
         i.mpv = None;
+        i.error = None;
         i.own_window = s.own_window;
         match mpv::Mpv::new(s.libmpv_path.as_deref(), opts, on_event) {
             Ok(m) => i.mpv = Some(m),
@@ -107,8 +152,44 @@ impl Player {
     /// Settings that mpv can change while running.
     pub fn apply(&self, s: &Settings) {
         if let Some(m) = &self.inner.borrow().mpv {
+            let (keepaspect, panscan) = video_fit(s.video_fit);
+            let cs = s.cache_secs.clamp(5, 60);
             m.set("hwdec", hwdec(s.hardware_decoding));
+            let d = deinterlace(s.deinterlace);
+            if !m.set_checked("deinterlace", d) && d == "auto" {
+                m.set("deinterlace", "no");
+            }
+            m.set("keepaspect", if keepaspect { "yes" } else { "no" });
+            m.set("panscan", panscan);
             m.set("cache", if s.cache { "yes" } else { "no" });
+            m.set("cache-secs", &cs.to_string());
+            m.set("demuxer-readahead-secs", &cs.saturating_mul(2).max(20).to_string());
+            m.set("demuxer-max-bytes", if cs >= 30 { "64MiB" } else { "32MiB" });
+            m.set("sub-scale", sub_scale(s.subtitle_size));
+            m.set("alang", &mpv::expand_lang_list(&s.audio_lang));
+            m.set("slang", &mpv::expand_lang_list(&s.sub_lang));
+            if s.own_window {
+                m.set("fullscreen", if s.start_fullscreen { "yes" } else { "no" });
+            }
+        }
+    }
+
+    /// Apply a change to the default subtitle setting immediately to the running player.
+    pub fn apply_subtitles(&self, mode: SubtitleMode) {
+        if let Some(m) = self.mpv() {
+            m.set("sid", sid(mode));
+        }
+        self.refresh_tracks();
+    }
+
+    /// Apply a change to the default volume setting.
+    pub fn apply_default_volume(&self, v: u8) {
+        let v = v.min(100);
+        if let Some(m) = self.mpv() {
+            m.set("volume", &v.to_string());
+        }
+        if let Some(w) = self.ui() {
+            w.global::<PlayerUi>().set_volume(v as f32);
         }
     }
 
@@ -121,7 +202,7 @@ impl Player {
     }
 
     /// Play `url`, from `start` seconds if given.
-    pub fn play(&self, item: Item, url: &str, live: bool, start: Option<f64>) {
+    pub fn play(&self, item: Item, url: &str, live: bool, start: Option<f64>, default_subs: SubtitleMode) {
         let Some(w) = self.ui() else { return };
         let p = w.global::<PlayerUi>();
         // No last frame of the previous stream while this one loads.
@@ -152,8 +233,10 @@ impl Player {
         i.second = -1;
         // Names mpv's window and on-screen title; IPTV URLs end in bare stream ids.
         mpv.set("force-media-title", &p.get_item().title);
-        // `start` applies to each file loaded after it is set, so always set it.
+        // `start`, `aid` and `sid` carry over across loads, so reset them to the user's defaults each time.
         mpv.set("start", &start.map_or("none".to_string(), |t| format!("{t:.0}")));
+        mpv.set("aid", "auto");
+        mpv.set("sid", sid(default_subs));
         if i.renderer.is_some() || i.own_window {
             mpv.load(url);
         } else if let Some(e) = i.error.clone() {
@@ -233,6 +316,26 @@ impl Player {
         self.refresh_tracks();
     }
 
+    /// Toggle closed captions / subtitles on or off for the current stream.
+    pub fn toggle_subs(&self) {
+        let (Some(m), Some(w)) = (self.mpv(), self.ui()) else { return };
+        let weak = w.as_weak();
+        std::thread::spawn(move || {
+            let cur = m.get("sid").unwrap_or_else(|| "no".into());
+            if cur == "no" || cur.is_empty() {
+                m.set("sid", "auto");
+                if m.get("sid").as_deref().is_none_or(|v| v == "no" || v.is_empty())
+                    && let Some(first) = m.tracks().into_iter().find(|t| t.1 == "sub").map(|t| t.0)
+                {
+                    m.set("sid", &first);
+                }
+            } else {
+                m.set("sid", "no");
+            }
+            refresh_tracks_on(m, weak);
+        });
+    }
+
     pub fn set_fullscreen(&self, on: bool) {
         if let Some(w) = self.ui() {
             w.window().set_fullscreen(on);
@@ -244,24 +347,7 @@ impl Player {
     fn refresh_tracks(&self) {
         let (Some(m), Some(w)) = (self.mpv(), self.ui()) else { return };
         let weak = w.as_weak();
-        std::thread::spawn(move || {
-            let tracks = m.tracks();
-            let _ = weak.upgrade_in_event_loop(move |w| {
-                let pick = |kind: &str| -> Vec<Track> {
-                    tracks
-                        .iter()
-                        .filter(|t| t.1 == kind)
-                        .map(|(id, _, label, on)| Track { id: id.as_str().into(), label: label.as_str().into(), on: *on })
-                        .collect()
-                };
-                let mut subs = pick("sub");
-                let any_on = subs.iter().any(|t| t.on);
-                subs.insert(0, Track { id: "no".into(), label: "Off".into(), on: !any_on });
-                let p = w.global::<PlayerUi>();
-                p.set_audio(crate::app::model(pick("audio")));
-                p.set_subs(crate::app::model(subs));
-            });
-        });
+        std::thread::spawn(move || refresh_tracks_on(m, weak));
     }
 
     /// Apply an mpv event to the UI. Returns true when playback ended on its own.
@@ -324,6 +410,25 @@ impl Player {
         }
         false
     }
+}
+
+fn refresh_tracks_on(m: mpv::Mpv, weak: slint::Weak<AppWindow>) {
+    let tracks = m.tracks();
+    let _ = weak.upgrade_in_event_loop(move |w| {
+        let pick = |kind: &str| -> Vec<Track> {
+            tracks
+                .iter()
+                .filter(|t| t.1 == kind)
+                .map(|(id, _, label, on)| Track { id: id.as_str().into(), label: label.as_str().into(), on: *on })
+                .collect()
+        };
+        let mut subs = pick("sub");
+        let any_on = subs.iter().any(|t| t.on);
+        subs.insert(0, Track { id: "no".into(), label: "Off".into(), on: !any_on });
+        let p = w.global::<PlayerUi>();
+        p.set_audio(crate::app::model(pick("audio")));
+        p.set_subs(crate::app::model(subs));
+    });
 }
 
 fn render(weak: &slint::Weak<AppWindow>, inner: &Rc<RefCell<Inner>>, api: &GraphicsAPI) {

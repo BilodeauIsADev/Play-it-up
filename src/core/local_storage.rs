@@ -2,11 +2,15 @@
 //! LevelDB), where it kept the watch history.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The value the app's `file://` page stored under `key`. `dir` is the `leveldb` folder.
 pub fn read(dir: &Path, key: &str) -> Option<String> {
     // Work on a copy: opening a LevelDB replays its log and rewrites files.
-    let tmp = std::env::temp_dir().join(format!("play-it-up-localstorage-{}", std::process::id()));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("play-it-up-localstorage-{}-{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let out = copy_dir(dir, &tmp).and_then(|()| {
         let opts = rusty_leveldb::Options { create_if_missing: false, ..Default::default() };

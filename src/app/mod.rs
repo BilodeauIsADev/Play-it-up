@@ -67,6 +67,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     // A downloaded update the user didn't install goes in on quit, without restarting the app.
     with(|c| {
         c.save_progress_sync();
+        c.persist_volume_if_remembered();
         if let Some(path) = c.st.borrow_mut().update.path.take() {
             let _ = updater::install(&path, false);
         }
@@ -180,6 +181,13 @@ struct State {
     live_order: Option<Arc<Vec<u32>>>,
     libmpv: Option<Result<String, String>>,
     started_libmpv: Option<String>,
+    /// Extra mpv options were edited during playback; restart mpv once playback stops.
+    mpv_restart_pending: bool,
+    /// Player volume changed during an active session; persisted on stop/quit if `remember_volume`.
+    volume_dirty: bool,
+    last_volume: u8,
+    /// Feedback line in Settings › Privacy & data.
+    data_status: String,
 }
 
 impl State {
@@ -305,6 +313,31 @@ fn kind_of_page(p: Page) -> Option<usize> {
     }
 }
 
+fn page_for_start(p: StartPage) -> Page {
+    match p {
+        StartPage::Home => Page::Home,
+        StartPage::Live => Page::Live,
+        StartPage::Movies => Page::Movies,
+        StartPage::Shows => Page::Shows,
+        StartPage::Favorites => Page::Favorites,
+    }
+}
+
+const SEEK_STEPS: [u16; 4] = [5, 10, 15, 30];
+const CACHE_SECS: [u16; 4] = [5, 10, 20, 30];
+
+fn seek_step_index(secs: u16) -> i32 {
+    SEEK_STEPS.iter().position(|&s| s == secs).unwrap_or(1) as i32
+}
+
+fn cache_mode_index(cache: bool, secs: u16) -> i32 {
+    if !cache {
+        0
+    } else {
+        (CACHE_SECS.iter().position(|&s| s == secs).unwrap_or(1) + 1) as i32
+    }
+}
+
 fn count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
@@ -360,7 +393,9 @@ impl Ctl {
             favorites: store.favorites().into_iter().collect(),
             recent: store.recent(),
             progress: store.progress(),
+            sort: settings.default_sort.to_i32(),
             started_libmpv: settings.libmpv_path.clone(),
+            last_volume: settings.default_volume,
             settings: settings.clone(),
             ..Default::default()
         };
@@ -379,6 +414,11 @@ impl Ctl {
         });
         ctl.player.start(&settings, |e| ui(move |c| c.on_player_event(e)));
         ctl.wire(w);
+        {
+            let a = w.global::<App>();
+            a.set_sort(settings.default_sort.to_i32());
+            a.set_live_grid(settings.default_live_grid);
+        }
         ctl.tick();
         ctl.timers[0].start(slint::TimerMode::Repeated, std::time::Duration::from_secs(15), || with(|c| c.tick()));
         // Guide data goes stale as programmes end; ask again every ten minutes.
@@ -386,9 +426,15 @@ impl Ctl {
             with(|c| c.reset_epg())
         });
         ctl.refresh_sources();
+        if !ctl.st.borrow().sources.is_empty() {
+            let start = page_for_start(settings.start_page);
+            if start != Page::Home {
+                ctl.navigate(start);
+            }
+        }
         ctl.render_prefs();
         ctl.probe_libmpv();
-        if updater::can_self_update() {
+        if updater::can_self_update() && settings.auto_update_check {
             ctl.check_update(true);
         }
         w.global::<App>().set_ready(true);
@@ -415,13 +461,17 @@ impl Ctl {
             let mut out = Vec::new();
             with(|c| {
                 let now = now_ms();
-                out = views::programs(&c.epg_for(&id), views::guide_start(now), now);
+                let clock_24h = c.st.borrow().settings.clock_24h;
+                out = views::programs(&c.epg_for(&id), views::guide_start(now), now, clock_24h);
             });
             model(out)
         });
         a.on_now_on(|id, _, _| {
             let mut out = crate::NowInfo { progress: -1.0, ..Default::default() };
-            with(|c| out = views::now_info(&c.epg_for(&id), now_ms()));
+            with(|c| {
+                let clock_24h = c.st.borrow().settings.clock_24h;
+                out = views::now_info(&c.epg_for(&id), now_ms(), clock_24h);
+            });
             out
         });
         a.on_is_fav(|id, _| {
@@ -508,6 +558,7 @@ impl Ctl {
         p.on_seek_by(|v| with(|c| c.player.seek_by(v)));
         p.on_set_volume(|v| with(|c| c.player.set_volume(v)));
         p.on_toggle_mute(|| with(|c| c.player.toggle_mute()));
+        p.on_toggle_subs(|| with(|c| c.player.toggle_subs()));
         p.on_set_fullscreen(|on| with(|c| c.player.set_fullscreen(on)));
         p.on_minimize(|| {
             with(|c| {
@@ -516,6 +567,7 @@ impl Ctl {
                     w.global::<crate::Player>().set_mini(true);
                 }
                 c.save_progress();
+                c.persist_volume_if_remembered();
                 c.rebuild_watched();
             })
         });
@@ -538,27 +590,152 @@ impl Ctl {
         s.on_refresh_source(|id| with(|c| c.refresh_source(id.to_string())));
         s.on_remove_source(|id| with(|c| c.remove_source(&id)));
         s.on_set_password(|id, pw| with(|c| c.set_password(id.to_string(), pw.to_string())));
+        s.on_set_subtitles(|i| {
+            with(|c| {
+                let mode = [SubtitleMode::Off, SubtitleMode::Auto][i.clamp(0, 1) as usize];
+                c.edit_settings(|s| s.subtitles = mode);
+                c.player.apply_subtitles(mode);
+            })
+        });
+        s.on_set_subtitle_size(|i| {
+            with(|c| {
+                let size = [SubtitleSize::Small, SubtitleSize::Normal, SubtitleSize::Large, SubtitleSize::ExtraLarge][i.clamp(0, 3) as usize];
+                c.edit_settings(|s| s.subtitle_size = size);
+            })
+        });
+        s.on_set_audio_lang(|t| {
+            with(|c| {
+                let t = t.trim().to_string();
+                if c.st.borrow().settings.audio_lang != t {
+                    c.edit_settings(|s| s.audio_lang = t);
+                }
+            })
+        });
+        s.on_set_sub_lang(|t| {
+            with(|c| {
+                let t = t.trim().to_string();
+                if c.st.borrow().settings.sub_lang != t {
+                    c.edit_settings(|s| s.sub_lang = t);
+                }
+            })
+        });
+        s.on_set_volume(|v| {
+            with(|c| {
+                let v = v.clamp(0, 100) as u8;
+                {
+                    let mut st = c.st.borrow_mut();
+                    st.volume_dirty = false;
+                    st.last_volume = v;
+                }
+                c.edit_settings(|s| s.default_volume = v);
+                c.player.apply_default_volume(v);
+            })
+        });
+        s.on_set_remember_volume(|on| with(|c| c.edit_settings(|s| s.remember_volume = on)));
+        s.on_set_start_fullscreen(|on| with(|c| c.edit_settings(|s| s.start_fullscreen = on)));
+        s.on_set_seek_step(|i| {
+            with(|c| {
+                let secs = SEEK_STEPS[i.clamp(0, 3) as usize];
+                c.edit_settings(|s| s.seek_secs = secs);
+            })
+        });
+        s.on_set_resume_playback(|on| {
+            with(|c| {
+                c.edit_settings(|s| s.resume_playback = on);
+                c.rebuild_watched();
+            })
+        });
+        s.on_set_autoplay_next(|on| with(|c| c.edit_settings(|s| s.autoplay_next = on)));
+        s.on_set_start_page(|i| {
+            with(|c| {
+                let page = [StartPage::Home, StartPage::Live, StartPage::Movies, StartPage::Shows, StartPage::Favorites][i.clamp(0, 4) as usize];
+                c.edit_settings(|s| s.start_page = page);
+            })
+        });
+        s.on_set_default_live_grid(|on| {
+            with(|c| {
+                c.edit_settings(|s| s.default_live_grid = on);
+                if let Some(w) = c.w() {
+                    w.global::<App>().set_live_grid(on);
+                }
+            })
+        });
+        s.on_set_default_sort(|i| {
+            with(|c| {
+                let order = SortOrder::from_i32(i);
+                c.edit_settings(|s| s.default_sort = order);
+                c.st.borrow_mut().sort = order.to_i32();
+                if let Some(w) = c.w() {
+                    w.global::<App>().set_sort(order.to_i32());
+                }
+                (0..3).for_each(|k| c.rebuild_listing(k));
+                c.rebuild_favorites();
+                c.rebuild_search();
+            })
+        });
+        s.on_set_clock_24h(|on| {
+            with(|c| {
+                c.edit_settings(|s| s.clock_24h = on);
+                c.refresh_clock_views();
+            })
+        });
+        s.on_set_clean_titles(|on| {
+            with(|c| {
+                c.edit_settings(|s| s.clean_titles = on);
+                c.rebuild_all();
+            })
+        });
         s.on_set_hwdec(|i| {
             with(|c| {
                 c.edit_settings(|s| s.hardware_decoding = [Hwdec::Auto, Hwdec::Yes, Hwdec::No][i.clamp(0, 2) as usize]);
             })
         });
-        s.on_set_cache(|on| with(|c| c.edit_settings(|s| s.cache = on)));
+        s.on_set_deinterlace(|i| {
+            with(|c| {
+                c.edit_settings(|s| s.deinterlace = [Deinterlace::Auto, Deinterlace::Yes, Deinterlace::No][i.clamp(0, 2) as usize]);
+            })
+        });
+        s.on_set_video_fit(|i| {
+            with(|c| {
+                c.edit_settings(|s| s.video_fit = [VideoFit::Fit, VideoFit::Fill, VideoFit::Stretch][i.clamp(0, 2) as usize]);
+            })
+        });
+        s.on_set_cache_mode(|i| {
+            with(|c| {
+                c.edit_settings(|s| {
+                    if i <= 0 {
+                        s.cache = false;
+                    } else {
+                        s.cache = true;
+                        s.cache_secs = CACHE_SECS[(i - 1).clamp(0, 3) as usize];
+                    }
+                });
+            })
+        });
         s.on_set_own_window(|on| {
             with(|c| {
+                c.st.borrow_mut().mpv_restart_pending = false;
                 c.edit_settings(|s| s.own_window = on);
                 // The video output is fixed when mpv starts, so start a new one.
                 c.player.stop();
                 c.player.start(&c.st.borrow().settings, |e| ui(move |c| c.on_player_event(e)));
             })
         });
-        s.on_set_volume(|v| with(|c| c.edit_settings(|s| s.default_volume = v.clamp(0, 100) as u8)));
         s.on_set_libmpv_path(|p| {
             with(|c| {
-                c.edit_settings(|s| s.libmpv_path = Some(p.trim().to_string()).filter(|p| !p.is_empty()));
+                let next = Some(p.trim().to_string()).filter(|p| !p.is_empty());
+                if c.st.borrow().settings.libmpv_path == next {
+                    return;
+                }
+                c.edit_settings(|s| s.libmpv_path = next);
                 c.probe_libmpv();
             })
         });
+        s.on_set_extra_args(|raw| with(|c| c.set_extra_args(&raw)));
+        s.on_set_auto_update_check(|on| with(|c| c.edit_settings(|s| s.auto_update_check = on)));
+        s.on_clear_history(|| with(|c| c.clear_history()));
+        s.on_clear_cache(|| with(|c| c.clear_cache()));
+        s.on_reset_preferences(|| with(|c| c.reset_preferences()));
         s.on_browse_libmpv(|| {
             std::thread::spawn(|| {
                 let pick = rfd::FileDialog::new().set_title("Choose libmpv").pick_file();
@@ -641,8 +818,14 @@ impl Ctl {
         let a = w.global::<App>();
         a.set_page_scrolled(false);
         a.set_page(p);
-        if p == Page::Settings && !a.get_update_nudge().is_empty() {
-            a.set_update_nudge("".into());
+        if p == Page::Settings {
+            if !a.get_update_nudge().is_empty() {
+                a.set_update_nudge("".into());
+            }
+            if !self.st.borrow().data_status.is_empty() {
+                self.st.borrow_mut().data_status.clear();
+                self.render_prefs();
+            }
         }
     }
 
@@ -667,17 +850,29 @@ impl Ctl {
         // Keep where the previous title got to before switching.
         self.save_progress();
         self.store.push_recent(ch.clone());
+        let was_full = self.w().is_some_and(|w| {
+            let p = w.global::<crate::Player>();
+            p.get_active() && !p.get_mini()
+        });
         let live = ch.kind == StreamKind::Live;
-        let start = {
+        let (start, clean, default_subs, start_fullscreen, own_window) = {
             let mut st = self.st.borrow_mut();
             st.recent = self.store.recent();
             if !st.queue.iter().any(|q| q.id == ch.id) {
                 st.queue.clear();
             }
             st.saved_at = now_ms();
-            if live { None } else { st.progress.get(&ch.id).and_then(Progress::resume_at) }
+            let start = if live || !st.settings.resume_playback {
+                None
+            } else {
+                st.progress.get(&ch.id).and_then(Progress::resume_at)
+            };
+            (start, st.settings.clean_titles, st.settings.subtitles, st.settings.start_fullscreen, st.settings.own_window)
         };
-        self.player.play(views::item(&ch), &url, live, start);
+        self.player.play(views::item(&ch, clean), &url, live, start, default_subs);
+        if !was_full && start_fullscreen && !own_window {
+            self.player.set_fullscreen(true);
+        }
         if let Some(w) = self.w() {
             let st = self.st.borrow();
             let pl = w.global::<crate::Player>();
@@ -698,14 +893,14 @@ impl Ctl {
                             Some(order) => order[j] as usize,
                             None => j,
                         };
-                        raw.get(ri).map(views::item_entry)
+                        raw.get(ri).map(|e| views::item_entry(e, clean))
                     })
                     .collect()
             } else {
                 let at = st.queue.iter().position(|q| q.id == ch.id);
                 at.map(|at| {
                     around(st.queue.len(), at)
-                        .map(|j| Item { progress: st.watched(&st.queue[j].id), ..views::item(&st.queue[j]) })
+                        .map(|j| Item { progress: st.watched(&st.queue[j].id), ..views::item(&st.queue[j], clean) })
                         .collect()
                 })
                 .unwrap_or_default()
@@ -776,8 +971,47 @@ impl Ctl {
 
     fn stop(&self) {
         self.save_progress();
+        self.persist_volume_if_remembered();
         self.player.stop();
+        self.apply_pending_mpv_restart();
         self.rebuild_watched();
+    }
+
+    fn persist_volume_if_remembered(&self) {
+        let updated = {
+            let mut st = self.st.borrow_mut();
+            if st.settings.remember_volume && st.volume_dirty {
+                st.volume_dirty = false;
+                if st.settings.default_volume != st.last_volume {
+                    st.settings.default_volume = st.last_volume;
+                    Some(st.settings.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(s) = updated {
+            self.store.set_settings(s);
+            self.render_prefs();
+        }
+    }
+
+    fn apply_pending_mpv_restart(&self) {
+        let restart = {
+            let mut st = self.st.borrow_mut();
+            if st.mpv_restart_pending {
+                st.mpv_restart_pending = false;
+                Some(st.settings.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(s) = restart {
+            self.player.start(&s, |e| ui(move |c| c.on_player_event(e)));
+            self.render_prefs();
+        }
     }
 
     /// Views that show watch progress.
@@ -827,6 +1061,13 @@ impl Ctl {
     }
 
     fn on_player_event(&self, e: player::Event) {
+        if let player::Event::Volume(v) = e
+            && self.w().is_some_and(|w| w.global::<crate::Player>().get_active())
+        {
+            let mut st = self.st.borrow_mut();
+            st.last_volume = v.round().clamp(0.0, 100.0) as u8;
+            st.volume_dirty = true;
+        }
         let tick = matches!(e, player::Event::Position(_));
         if self.player.handle(e) {
             self.finished();
@@ -838,18 +1079,24 @@ impl Ctl {
     /// A movie or episode played to the end: mark it watched and go on to the next episode.
     fn finished(&self) {
         let Some(w) = self.w() else { return };
+        self.persist_volume_if_remembered();
         let p = w.global::<crate::Player>();
         let id = p.get_item().id.to_string();
         let dur = (p.get_duration() as f64).max(1.0);
         self.set_progress(&id, dur, dur);
         let next = {
             let st = self.st.borrow();
-            st.queue.iter().position(|q| q.id == id).and_then(|i| st.queue.get(i + 1)).cloned()
+            if st.settings.autoplay_next {
+                st.queue.iter().position(|q| q.id == id).and_then(|i| st.queue.get(i + 1)).cloned()
+            } else {
+                None
+            }
         };
         match next {
             Some(ch) => self.play(ch),
             None => {
                 self.player.stop();
+                self.apply_pending_mpv_restart();
                 self.rebuild_watched();
             }
         }
@@ -1206,6 +1453,100 @@ impl Ctl {
         self.rebuild_all();
     }
 
+    fn set_extra_args(&self, raw: &str) {
+        let parsed = player::mpv::parse_extra_args(raw);
+        let changed = self.st.borrow().settings.extra_args != parsed;
+        if !changed {
+            self.render_prefs();
+            return;
+        }
+        let active = self.w().is_some_and(|w| w.global::<crate::Player>().get_active());
+        let s = {
+            let mut st = self.st.borrow_mut();
+            st.settings.extra_args = parsed;
+            st.mpv_restart_pending = active;
+            st.settings.clone()
+        };
+        self.store.set_settings(s.clone());
+        if !active {
+            self.player.start(&s, |e| ui(move |c| c.on_player_event(e)));
+        }
+        self.render_prefs();
+    }
+
+    fn clear_history(&self) {
+        self.store.clear_history();
+        {
+            let mut st = self.st.borrow_mut();
+            st.recent.clear();
+            st.progress.clear();
+            st.data_status = "Watch history cleared.".into();
+        }
+        self.rebuild_watched();
+        self.render_prefs();
+    }
+
+    fn clear_cache(&self) {
+        self.catalogs.clear_all();
+        self.reset_epg();
+        let has_active = {
+            let mut st = self.st.borrow_mut();
+            let active = st.active.is_some();
+            st.data_status = if active {
+                "Cached data cleared. Reloading active source…".into()
+            } else {
+                "Cached data cleared.".into()
+            };
+            active
+        };
+        self.render_prefs();
+        if has_active {
+            self.load(0, true, true);
+        }
+    }
+
+    fn reset_preferences(&self) {
+        let (s, needs_restart, live_grid, sort) = {
+            let mut st = self.st.borrow_mut();
+            let prev_own = st.settings.own_window;
+            let prev_extra = st.settings.extra_args.clone();
+            st.settings.reset_preferences();
+            let restart = prev_own != st.settings.own_window || prev_extra != st.settings.extra_args;
+            st.sort = st.settings.default_sort.to_i32();
+            st.volume_dirty = false;
+            st.last_volume = st.settings.default_volume;
+            st.mpv_restart_pending = false;
+            st.data_status = "Preferences reset to defaults.".into();
+            (st.settings.clone(), restart, st.settings.default_live_grid, st.sort)
+        };
+        self.store.set_settings(s.clone());
+        if let Some(w) = self.w() {
+            let a = w.global::<App>();
+            a.set_live_grid(live_grid);
+            a.set_sort(sort);
+        }
+        if needs_restart {
+            self.player.stop();
+            self.player.start(&s, |e| ui(move |c| c.on_player_event(e)));
+        } else {
+            self.player.apply(&s);
+            self.player.apply_subtitles(s.subtitles);
+            self.player.apply_default_volume(s.default_volume);
+        }
+        self.refresh_clock_views();
+        self.rebuild_all();
+        self.render_prefs();
+    }
+
+    fn refresh_clock_views(&self) {
+        self.tick_inner(true);
+        if let Some(w) = self.w() {
+            let a = w.global::<App>();
+            a.set_epg_reset(a.get_epg_reset() + 1);
+            a.set_epg_epoch(a.get_epg_epoch() + 1);
+        }
+    }
+
     fn probe_libmpv(&self) {
         let path = self.st.borrow().settings.libmpv_path.clone();
         std::thread::spawn(move || {
@@ -1320,18 +1661,23 @@ impl Ctl {
 
     /// Every minute: move the guide's time ruler and now-line.
     fn tick(&self) {
+        self.tick_inner(false);
+    }
+
+    fn tick_inner(&self, force: bool) {
         let Some(w) = self.w() else { return };
         let a = w.global::<App>();
         let now = now_ms();
         let minute = (now / 60_000) as i32;
-        if a.get_clock() == minute {
+        if !force && a.get_clock() == minute {
             return;
         }
+        let clock_24h = self.st.borrow().settings.clock_24h;
         let start = views::guide_start(now);
         a.set_clock(minute);
-        a.set_guide_times(model(views::guide_times(start)));
+        a.set_guide_times(model(views::guide_times(start, clock_24h)));
         a.set_guide_now((now - start) as f32 / views::GUIDE_SPAN_MS as f32);
-        a.set_guide_now_text(views::hhmm(now).into());
+        a.set_guide_now_text(views::hhmm(now, clock_24h).into());
     }
 
     fn rebuild_all(&self) {
@@ -1406,6 +1752,7 @@ impl Ctl {
         let raw = st.raw[k].clone();
         let sel = st.cats[k].clone();
         let live = k == 0;
+        let clean = st.settings.clean_titles;
         let (idx, is_empty) = if sel.is_empty() && st.sort == 0 {
             let idx = st.shown[k].indices.clone();
             let empty = st.shown_len(k) == 0;
@@ -1420,7 +1767,7 @@ impl Ctl {
                     })
                     .collect()
             };
-            let name = |i: &u32| views::clean_title(raw.get(*i as usize).map_or("", |e| e.name()), live).to_lowercase();
+            let name = |i: &u32| views::display_title(raw.get(*i as usize).map_or("", |e| e.name()), live, clean).to_lowercase();
             match st.sort {
                 1 => v.sort_by_cached_key(name),
                 2 => v.sort_by_cached_key(|i| std::cmp::Reverse(name(i))),
@@ -1443,7 +1790,7 @@ impl Ctl {
                 let pool = if with_art.is_empty() { &top } else { &with_art };
                 st.featured[k] = pick_random(pool).map(|e| e.id_string());
             }
-            st.featured[k].as_deref().and_then(|id| raw.find(id)).map(views::hero_entry).unwrap_or_default()
+            st.featured[k].as_deref().and_then(|id| raw.find(id)).map(|e| views::hero_entry(e, clean)).unwrap_or_default()
         };
         if live {
             st.live_order = idx.clone();
@@ -1454,7 +1801,7 @@ impl Ctl {
             cats,
             cat,
             cat_query: st.cat_query[k].as_str().into(),
-            items: slint::ModelRc::new(Rows { cat: raw, idx }),
+            items: slint::ModelRc::new(Rows { cat: raw, idx, clean_titles: clean }),
             loading: st.loading[k],
             error: st.errors[k].as_str().into(),
             empty: empty.into(),
@@ -1478,7 +1825,8 @@ impl Ctl {
         if st.featured[k].as_deref() == Some(id) {
             return;
         }
-        let Some(hero) = st.find_kind(k, id).map(views::hero_entry) else { return };
+        let clean = st.settings.clean_titles;
+        let Some(hero) = st.find_kind(k, id).map(|e| views::hero_entry(e, clean)) else { return };
         st.featured[k] = Some(id.to_string());
         set_hero(&w.global::<App>(), k, hero);
     }
@@ -1545,18 +1893,19 @@ impl Ctl {
                 .or_else(first_any);
             st.spotlight = pick.map(|(k, e)| (k, e.id_string()));
         }
+        let clean = st.settings.clean_titles;
         let hero = st
             .spotlight
             .as_ref()
             .and_then(|(k, id)| st.find_kind(*k, id))
-            .map(views::hero_entry)
+            .map(|e| views::hero_entry(e, clean))
             .unwrap_or_default();
 
         let take_items = |k: usize, n: usize| {
             model(
                 st.shown_indices(k)
                     .take(n)
-                    .filter_map(|i| st.raw[k].get(i as usize).map(views::item_entry))
+                    .filter_map(|i| st.raw[k].get(i as usize).map(|e| views::item_entry(e, clean)))
                     .collect::<Vec<_>>(),
             )
         };
@@ -1570,7 +1919,7 @@ impl Ctl {
             for i in st.shown_indices(0) {
                 let Some(e) = st.raw[0].get(i as usize) else { continue };
                 if e.cat_idx().is_some_and(|ci| cat_ok[ci]) {
-                    out.push(views::item_entry(e));
+                    out.push(views::item_entry(e, clean));
                     if out.len() >= 14 {
                         break;
                     }
@@ -1587,8 +1936,8 @@ impl Ctl {
             .map(|r| {
                 let base = st
                     .find_kind(r.kind as usize, &r.id)
-                    .map(views::item_entry)
-                    .unwrap_or_else(|| views::item(r));
+                    .map(|e| views::item_entry(e, clean))
+                    .unwrap_or_else(|| views::item(r, clean));
                 Item { progress: st.watched(&r.id), ..base }
             })
             .take(14)
@@ -1619,7 +1968,7 @@ impl Ctl {
                 idxs.sort_unstable();
                 for i in idxs {
                     if let Some(e) = st.raw[k].get(i) {
-                        favs.push(views::item_entry(e));
+                        favs.push(views::item_entry(e, clean));
                         if favs.len() >= 14 {
                             break;
                         }
@@ -1659,6 +2008,7 @@ impl Ctl {
     fn rebuild_favorites(&self) {
         let Some(w) = self.w() else { return };
         let st = self.st.borrow();
+        let clean = st.settings.clean_titles;
         // Favorites ignore the country/language filter, like before.
         let favs = |k: usize| -> Vec<Item> {
             if st.favorites.is_empty() {
@@ -1666,7 +2016,7 @@ impl Ctl {
             }
             let mut idxs: Vec<usize> = st.favorites.iter().filter_map(|id| st.raw[k].find_idx(id)).collect();
             idxs.sort_unstable();
-            idxs.into_iter().filter_map(|i| st.raw[k].get(i).map(views::item_entry)).collect()
+            idxs.into_iter().filter_map(|i| st.raw[k].get(i).map(|e| views::item_entry(e, clean))).collect()
         };
         let (mut live, mut vod) = (favs(0), [favs(1), favs(2)].concat());
         sort_items(&mut live, st.sort);
@@ -1681,6 +2031,7 @@ impl Ctl {
         const CAP: usize = 60;
         let Some(w) = self.w() else { return };
         let st = self.st.borrow();
+        let clean = st.settings.clean_titles;
         let q = st.query.trim().to_lowercase();
         let mut found: [(Vec<Item>, usize); 3] = Default::default();
         if !q.is_empty() {
@@ -1693,7 +2044,7 @@ impl Ctl {
                     if hit {
                         found[k].1 += 1;
                         if found[k].0.len() < CAP {
-                            found[k].0.push(views::item_entry(e));
+                            found[k].0.push(views::item_entry(e, clean));
                         }
                     }
                 }
@@ -1768,17 +2119,18 @@ impl Ctl {
                     .unwrap_or_default();
                 let order: Vec<&Episode> = info.map(|i| s.seasons.iter().filter_map(|(n, _)| i.episodes.get(n)).flatten().collect()).unwrap_or_default();
                 let up = next_up(&order, &st.progress);
+                let clean = st.settings.clean_titles;
                 let (cta, cta_id) = match up {
                     Some((i, resume)) => {
                         let e = order[i];
-                        let verb = if resume { "Resume" } else { "Play" };
+                        let verb = if resume && st.settings.resume_playback { "Resume" } else { "Play" };
                         let label = if e.episode_num > 0 { format!("{verb} S{} · E{}", e.season, e.episode_num) } else { verb.to_string() };
                         (label, e.channel.id.clone())
                     }
                     None => ("Play".into(), String::new()),
                 };
-                let mut item = views::item(show);
-                if let Some(name) = info.map(|i| views::clean_title(&i.name, false)).filter(|n| !n.is_empty()) {
+                let mut item = views::item(show, clean);
+                if let Some(name) = info.map(|i| views::display_title(&i.name, false, clean)).filter(|n| !n.is_empty()) {
                     item.title = name.into();
                 }
                 Series {
@@ -1824,8 +2176,12 @@ impl Ctl {
                     .into_iter()
                     .filter_map(|(k, v)| v.as_ref().map(|v| format!("{k}: {v}")))
                     .collect();
-                let resume = st.progress.get(&ch.id).and_then(Progress::resume_at);
-                let mut item = views::item(ch);
+                let resume = if st.settings.resume_playback {
+                    st.progress.get(&ch.id).and_then(Progress::resume_at)
+                } else {
+                    None
+                };
+                let mut item = views::item(ch, st.settings.clean_titles);
                 item.progress = st.watched(&ch.id);
                 Movie {
                     open: true,
@@ -1884,15 +2240,66 @@ impl Ctl {
         let p = w.global::<Prefs>();
         let s = &st.settings;
         p.set_version(VERSION.into());
+        // Playback
+        p.set_subtitles(match s.subtitles {
+            SubtitleMode::Off => 0,
+            SubtitleMode::Auto => 1,
+        });
+        p.set_subtitle_size(match s.subtitle_size {
+            SubtitleSize::Small => 0,
+            SubtitleSize::Normal => 1,
+            SubtitleSize::Large => 2,
+            SubtitleSize::ExtraLarge => 3,
+        });
+        p.set_audio_lang(s.audio_lang.as_str().into());
+        p.set_sub_lang(s.sub_lang.as_str().into());
+        p.set_volume(s.default_volume as i32);
+        p.set_remember_volume(s.remember_volume);
+        p.set_start_fullscreen(s.start_fullscreen);
+        p.set_seek_step(seek_step_index(s.seek_secs));
+        p.set_resume_playback(s.resume_playback);
+        p.set_autoplay_next(s.autoplay_next);
+        w.global::<crate::Player>().set_seek_step(s.seek_secs.clamp(1, 300) as i32);
+        // Interface
+        p.set_start_page(match s.start_page {
+            StartPage::Home => 0,
+            StartPage::Live => 1,
+            StartPage::Movies => 2,
+            StartPage::Shows => 3,
+            StartPage::Favorites => 4,
+        });
+        p.set_default_live_grid(s.default_live_grid);
+        p.set_default_sort(s.default_sort.to_i32());
+        p.set_clock_24h(s.clock_24h);
+        p.set_clean_titles(s.clean_titles);
+        // Player engine
         p.set_hwdec(match s.hardware_decoding {
             Hwdec::Auto => 0,
             Hwdec::Yes => 1,
             Hwdec::No => 2,
         });
-        p.set_cache(s.cache);
+        p.set_deinterlace(match s.deinterlace {
+            Deinterlace::Auto => 0,
+            Deinterlace::Yes => 1,
+            Deinterlace::No => 2,
+        });
+        p.set_video_fit(match s.video_fit {
+            VideoFit::Fit => 0,
+            VideoFit::Fill => 1,
+            VideoFit::Stretch => 2,
+        });
+        p.set_cache_mode(cache_mode_index(s.cache, s.cache_secs));
         p.set_own_window(s.own_window);
-        p.set_volume(s.default_volume as i32);
         p.set_libmpv_path(s.libmpv_path.as_deref().unwrap_or_default().into());
+        p.set_extra_args(player::mpv::format_extra_args(&s.extra_args).into());
+        p.set_extra_args_note(if st.mpv_restart_pending {
+            "Extra options will apply after playback stops.".into()
+        } else {
+            "".into()
+        });
+        // Updates & data
+        p.set_auto_update_check(s.auto_update_check);
+        p.set_data_status(st.data_status.as_str().into());
         let opts = |list: &[FilterOption], on: &[String]| {
             model(list.iter().map(|o| Opt { code: o.code.into(), label: o.label.into(), on: on.iter().any(|c| c == o.code) }).collect::<Vec<_>>())
         };

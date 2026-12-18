@@ -189,6 +189,10 @@ export component AppWindow inherits Window {
                     Player.toggle-mute();
                     return accept;
                 }
+                if (e.text == "c") {
+                    Player.toggle-subs();
+                    return accept;
+                }
                 if (e.text == Key.Escape) {
                     if (Player.fullscreen) {
                         Player.set-fullscreen(false);
@@ -199,7 +203,7 @@ export component AppWindow inherits Window {
                 }
                 if (e.text == Key.LeftArrow || e.text == Key.RightArrow) {
                     if (!Player.live) {
-                        Player.seek-by(e.text == Key.LeftArrow ? -10 : 10);
+                        Player.seek-by(e.text == Key.LeftArrow ? -Player.seek-step : Player.seek-step);
                     }
                     return accept;
                 }

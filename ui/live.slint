@@ -375,7 +375,7 @@ export component LivePage inherits Rectangle {
                         x: root.chan-w + (parent.width - root.chan-w) * i / App.guide-times.length;
                         y: 12px;
                         // Make room for the red now-pill instead of peeking out from under it.
-                        visible: App.guide-now < 0 || App.guide-now > 1 || self.x + self.preferred-width + 4px < self.now-x - 30px || self.x > self.now-x + 30px;
+                        visible: App.guide-now < 0 || App.guide-now > 1 || self.x + self.preferred-width + 4px < self.now-x - 38px || self.x > self.now-x + 38px;
                         text: t;
                         color: Theme.ink4;
                         font-size: 12px;

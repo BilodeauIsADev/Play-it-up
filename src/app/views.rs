@@ -16,6 +16,7 @@ pub fn model<T: Clone + 'static>(v: Vec<T>) -> ModelRc<T> {
 pub struct Rows {
     pub cat: Arc<Catalog>,
     pub idx: Option<Arc<Vec<u32>>>,
+    pub clean_titles: bool,
 }
 
 impl Model for Rows {
@@ -31,7 +32,7 @@ impl Model for Rows {
             Some(v) => *v.get(row)? as usize,
             None => row,
         };
-        self.cat.get(i).map(item_entry)
+        self.cat.get(i).map(|e| item_entry(e, self.clean_titles))
     }
     fn model_tracker(&self) -> &dyn ModelTracker {
         &()
@@ -154,7 +155,12 @@ pub fn kind_of_entry(e: EntryRef<'_>) -> i32 {
     }
 }
 
-pub fn item_entry(e: EntryRef<'_>) -> Item {
+/// The title shown on a card or hero, optionally stripping provider prefixes/tags.
+pub fn display_title(name: &str, live: bool, clean: bool) -> String {
+    if clean { clean_title(name, live) } else { name.trim().to_string() }
+}
+
+pub fn item_entry(e: EntryRef<'_>, clean: bool) -> Item {
     let kind = kind_of_entry(e);
     let fallback = match kind {
         0 => "Live",
@@ -165,7 +171,7 @@ pub fn item_entry(e: EntryRef<'_>) -> Item {
     let live = e.kind() == StreamKind::Live;
     let sub_owned: Option<String> = match e.kind() {
         StreamKind::Live => None,
-        _ if kind == 3 => e.group().map(|g| clean_title(g, false)),
+        _ if kind == 3 => e.group().map(|g| display_title(g, false, clean)),
         _ => e.year().map(|y| y.to_string()),
     };
     let sub = sub_owned
@@ -173,7 +179,7 @@ pub fn item_entry(e: EntryRef<'_>) -> Item {
         .or_else(|| if kind != 3 { e.group() } else { None })
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(fallback);
-    let title = if kind == 3 { e.name().to_string() } else { clean_title(e.name(), live) };
+    let title = if kind == 3 { e.name().to_string() } else { display_title(e.name(), live, clean) };
     Item {
         id: e.id_string().into(),
         mono: monogram(&title).into(),
@@ -188,7 +194,7 @@ pub fn item_entry(e: EntryRef<'_>) -> Item {
     }
 }
 
-pub fn hero_entry(e: EntryRef<'_>) -> Hero {
+pub fn hero_entry(e: EntryRef<'_>, clean: bool) -> Hero {
     let kind = kind_of_entry(e);
     let mut meta: Vec<String> = Vec::new();
     if let Some(y) = e.year() {
@@ -202,7 +208,7 @@ pub fn hero_entry(e: EntryRef<'_>) -> Hero {
     }
     Hero {
         show: true,
-        item: item_entry(e),
+        item: item_entry(e, clean),
         eyebrow: match kind {
             0 => "ON NOW",
             1 => "FEATURED MOVIE",
@@ -220,7 +226,7 @@ pub fn hero_entry(e: EntryRef<'_>) -> Hero {
     }
 }
 
-pub fn item(ch: &Channel) -> Item {
+pub fn item(ch: &Channel, clean: bool) -> Item {
     let fallback = match kind_of(ch) {
         0 => "Live",
         1 => "Movie",
@@ -231,11 +237,11 @@ pub fn item(ch: &Channel) -> Item {
     let sub = match ch.kind {
         StreamKind::Live => ch.group.clone(),
         // An episode's group is its show's name, as raw as the provider sent it.
-        _ if kind_of(ch) == 3 => ch.group.as_deref().map(|g| clean_title(g, false)),
+        _ if kind_of(ch) == 3 => ch.group.as_deref().map(|g| display_title(g, false, clean)),
         _ => year(&ch.release_date).or_else(|| ch.group.clone()),
     };
     // Episodes are already named "S1 · E2 · Title" for the player.
-    let title = if kind_of(ch) == 3 { ch.name.clone() } else { clean_title(&ch.name, live) };
+    let title = if kind_of(ch) == 3 { ch.name.clone() } else { display_title(&ch.name, live, clean) };
     Item {
         id: ch.id.as_str().into(),
         mono: monogram(&title).into(),
@@ -254,8 +260,9 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-pub fn hhmm(ms: i64) -> String {
-    Local.timestamp_millis_opt(ms).single().map(|t| t.format("%H:%M").to_string()).unwrap_or_default()
+pub fn hhmm(ms: i64, clock_24h: bool) -> String {
+    let fmt = if clock_24h { "%H:%M" } else { "%-I:%M %p" };
+    Local.timestamp_millis_opt(ms).single().map(|t| t.format(fmt).to_string()).unwrap_or_default()
 }
 
 /// "43 min left", "2 h 5 min left".
@@ -264,11 +271,11 @@ pub fn left_text(ms: i64) -> String {
     if min >= 60 { format!("{} h {} min left", min / 60, min % 60) } else { format!("{min} min left") }
 }
 
-pub fn now_info(entries: &[EpgEntry], now: i64) -> NowInfo {
+pub fn now_info(entries: &[EpgEntry], now: i64, clock_24h: bool) -> NowInfo {
     match entries.iter().find(|e| e.start <= now && now < e.end) {
         Some(e) => NowInfo {
             title: e.title.as_str().into(),
-            time: format!("{} – {}", hhmm(e.start), hhmm(e.end)).into(),
+            time: format!("{} – {}", hhmm(e.start, clock_24h), hhmm(e.end, clock_24h)).into(),
             left: left_text(e.end - now).into(),
             desc: e.description.as_deref().unwrap_or_default().into(),
             progress: (now - e.start) as f32 / (e.end - e.start).max(1) as f32,
@@ -286,11 +293,11 @@ pub fn guide_start(now: i64) -> i64 {
     now - now.rem_euclid(HALF_HOUR_MS)
 }
 
-pub fn guide_times(start: i64) -> Vec<slint::SharedString> {
-    (0..4).map(|i| hhmm(start + i * HALF_HOUR_MS).into()).collect()
+pub fn guide_times(start: i64, clock_24h: bool) -> Vec<slint::SharedString> {
+    (0..4).map(|i| hhmm(start + i * HALF_HOUR_MS, clock_24h).into()).collect()
 }
 
-pub fn programs(entries: &[EpgEntry], start: i64, now: i64) -> Vec<Program> {
+pub fn programs(entries: &[EpgEntry], start: i64, now: i64, clock_24h: bool) -> Vec<Program> {
     let end = start + GUIDE_SPAN_MS;
     entries
         .iter()
@@ -300,7 +307,7 @@ pub fn programs(entries: &[EpgEntry], start: i64, now: i64) -> Vec<Program> {
             let on = e.start <= now && now < e.end;
             Program {
                 title: e.title.as_str().into(),
-                time: format!("{} – {}", hhmm(e.start), hhmm(e.end)).into(),
+                time: format!("{} – {}", hhmm(e.start, clock_24h), hhmm(e.end, clock_24h)).into(),
                 x: (a - start) as f32 / GUIDE_SPAN_MS as f32,
                 w: (b - a) as f32 / GUIDE_SPAN_MS as f32,
                 now: on,
@@ -402,14 +409,18 @@ mod tests {
         let min = 60_000;
         let e = |a: i64, b: i64| EpgEntry { channel_id: "c".into(), title: "t".into(), description: None, start: start + a * min, end: start + b * min };
         // Starts before the window, runs into it, and is on now.
-        let p = programs(&[e(-30, 60), e(60, 200), e(300, 400)], start, start + 45 * min);
+        let p = programs(&[e(-30, 60), e(60, 200), e(300, 400)], start, start + 45 * min, true);
         assert_eq!(p.len(), 2);
         assert_eq!((p[0].x, p[0].w), (0.0, 0.5));
         assert!(p[0].now && (p[0].done - 0.75).abs() < 1e-6);
         assert_eq!((p[1].x, p[1].w), (0.5, 0.5));
         assert!(!p[1].now);
-        assert_eq!(now_info(&[e(30, 90)], start + 60 * min).left, "30 min left");
-        assert!(now_info(&[], 0).progress < 0.0);
+        assert_eq!(now_info(&[e(30, 90)], start + 60 * min, true).left, "30 min left");
+        assert!(now_info(&[], 0, true).progress < 0.0);
+        let t12 = hhmm(start, false);
+        assert!(t12.ends_with(" AM") || t12.ends_with(" PM"), "12h clock: {t12}");
+        assert_eq!(display_title("EN - Breaking Bad [MULTI-SUB]", false, false), "EN - Breaking Bad [MULTI-SUB]");
+        assert_eq!(display_title("EN - Breaking Bad [MULTI-SUB]", false, true), "Breaking Bad");
     }
 
     #[test]
