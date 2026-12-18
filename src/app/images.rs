@@ -53,6 +53,15 @@ pub fn get(images: &Images, key: &str) -> Image {
     images.get(key, || Some(key.to_string())).unwrap_or_default()
 }
 
+/// Remove all cached artwork from disk so Settings › Clear cached data clears it too.
+pub fn clear_disk_cache() {
+    let dir = dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else { return };
+    for e in rd.flatten() {
+        let _ = std::fs::remove_file(e.path());
+    }
+}
+
 /// TMDB serves full-size originals (megabytes) unless asked for a size; cards need ~240–340 px.
 fn sized(url: &str) -> Cow<'_, str> {
     let Some(at) = url.find("image.tmdb.org/t/p/").map(|i| i + "image.tmdb.org/t/p/".len()) else { return url.into() };

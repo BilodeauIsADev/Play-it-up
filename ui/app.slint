@@ -94,6 +94,16 @@ component TopBar inherits Rectangle {
                         }
                     }
                 }
+                if !root.narrow && App.source-count > 1: VerticalLayout {
+                    alignment: center;
+                    Tab {
+                        text: App.active-source-name;
+                        on: false;
+                        clicked => {
+                            App.cycle-source();
+                        }
+                    }
+                }
                 if !root.narrow && (App.page == Page.live || App.page == Page.movies || App.page == Page.shows || App.page == Page.favorites): VerticalLayout {
                     alignment: center;
                     RoundBtn {
@@ -125,7 +135,7 @@ component TopBar inherits Rectangle {
                 if App.page == Page.live || App.page == Page.movies || App.page == Page.shows || App.page == Page.favorites: VerticalLayout {
                     alignment: center;
                     Tab {
-                        text: App.sort == 0 ? "Sort" : App.sort == 1 ? "A–Z" : "Z–A";
+                        text: App.sort == 0 ? "Sort" : App.sort == 1 ? "A–Z" : App.sort == 2 ? "Z–A" : App.sort == 3 ? "Year" : "Rating";
                         on: App.sort != 0;
                         clicked => {
                             App.cycle-sort();
@@ -193,6 +203,10 @@ export component AppWindow inherits Window {
                     Player.toggle-subs();
                     return accept;
                 }
+                if (e.text == "l" && Player.live && Player.has-last) {
+                    Player.swap-last-channel();
+                    return accept;
+                }
                 if (e.text == Key.Escape) {
                     if (Player.fullscreen) {
                         Player.set-fullscreen(false);
@@ -225,6 +239,20 @@ export component AppWindow inherits Window {
             if (e.text == Key.Escape && App.series.open) {
                 App.close-series();
                 return accept;
+            }
+            if (!root.full-player && App.page == Page.live && !App.movie.open && !App.series.open && App.live.items.length > 0) {
+                if (e.text == Key.DownArrow) {
+                    App.live-hot = min(App.live.items.length - 1, App.live-hot + 1);
+                    return accept;
+                }
+                if (e.text == Key.UpArrow) {
+                    App.live-hot = max(0, App.live-hot - 1);
+                    return accept;
+                }
+                if (e.text == Key.Return) {
+                    App.activate(App.live.items[max(0, min(App.live-hot, App.live.items.length - 1))]);
+                    return accept;
+                }
             }
             return reject;
         }

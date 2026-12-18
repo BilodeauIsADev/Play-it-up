@@ -196,6 +196,20 @@ pub struct FilteredCatalog {
     pub categories: Vec<Category>,
 }
 
+/// Detect common adult / XXX IPTV category names without tripping on places like "Essex".
+pub fn is_adult_category(name: &str) -> bool {
+    let upper = name.to_uppercase();
+    if ["18+", "+18", "XXX", "NSFW", "PORN", "EROTIC", "HENTAI", "FOR ADULTS", "ADULT ONLY", "ADULTS ONLY"]
+        .iter()
+        .any(|t| upper.contains(t))
+    {
+        return true;
+    }
+    upper
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| matches!(tok, "ADULT" | "ADULTS" | "SEX" | "ONLYFANS" | "PLAYBOY"))
+}
+
 /// The matching entry indices and recounted categories, or None when no filter is set.
 pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: &[String]) -> Option<FilteredCatalog> {
     if countries.is_empty() && languages.is_empty() {
@@ -206,15 +220,58 @@ pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: 
         .iter()
         .map(|c| group_matches(Some(c.name.as_str()), countries, languages))
         .collect();
+    Some(filter_by_mask(catalog, &cat_ok, false))
+}
 
+/// Exclude adult and/or explicitly hidden categories unconditionally (never falls back).
+pub fn apply_hidden_filter(
+    catalog: &Catalog,
+    base: Option<FilteredCatalog>,
+    source_id: &str,
+    hide_adult: bool,
+    hidden_categories: &[String],
+) -> Option<FilteredCatalog> {
+    let prefix = format!("{source_id}:");
+    let has_hidden = hidden_categories.iter().any(|h| h.starts_with(&prefix));
+    if !hide_adult && !has_hidden {
+        return base;
+    }
+    let is_hidden = |name: &str| {
+        (hide_adult && is_adult_category(name))
+            || hidden_categories.iter().any(|h| h.strip_prefix(&prefix) == Some(name))
+    };
+    let blocked: Vec<bool> = catalog.categories.iter().map(|c| is_hidden(&c.name)).collect();
+    if !blocked.iter().any(|b| *b) {
+        return base;
+    }
+    match base {
+        Some(f) => {
+            let indices: Vec<u32> = f
+                .indices
+                .into_iter()
+                .filter(|&i| catalog.get(i as usize).and_then(|e| e.cat_idx()).is_none_or(|ci| !blocked[ci]))
+                .collect();
+            let categories: Vec<Category> = f.categories.into_iter().filter(|c| !is_hidden(&c.name)).collect();
+            Some(FilteredCatalog { indices, categories })
+        }
+        None => {
+            let cat_ok: Vec<bool> = blocked.iter().map(|b| !b).collect();
+            Some(filter_by_mask(catalog, &cat_ok, true))
+        }
+    }
+}
+
+fn filter_by_mask(catalog: &Catalog, cat_ok: &[bool], keep_uncategorized: bool) -> FilteredCatalog {
     let mut indices = Vec::new();
     let mut counts = vec![0usize; catalog.categories.len()];
     for entry in catalog.iter() {
-        if let Some(ci) = entry.cat_idx()
-            && cat_ok[ci]
-        {
-            indices.push(entry.index() as u32);
-            counts[ci] += 1;
+        match entry.cat_idx() {
+            Some(ci) if cat_ok[ci] => {
+                indices.push(entry.index() as u32);
+                counts[ci] += 1;
+            }
+            None if keep_uncategorized => indices.push(entry.index() as u32),
+            _ => {}
         }
     }
     indices.shrink_to_fit();
@@ -226,7 +283,7 @@ pub fn apply_content_filter(catalog: &Catalog, countries: &[String], languages: 
         .filter(|(_, n)| *n > 0)
         .map(|(c, count)| Category { count, ..c.clone() })
         .collect();
-    Some(FilteredCatalog { indices, categories })
+    FilteredCatalog { indices, categories }
 }
 
 /// Case-insensitive substring match without allocating for ASCII needles (`needle_lower` must be lowercased).
@@ -315,5 +372,12 @@ mod tests {
         assert_eq!(out.indices.len(), 2);
         assert_eq!(out.categories, [Category { id: "1".into(), name: "US | News".into(), count: 2 }]);
         assert!(apply_content_filter(&catalog, &[], &[]).is_none());
+        assert!(is_adult_category("XXX | Movies"));
+        assert!(is_adult_category("Adult 18+"));
+        assert!(!is_adult_category("UK | Essex TV"));
+        assert!(!is_adult_category("US | Classic Movies"));
+        let hidden = apply_hidden_filter(&catalog, Some(out), "s", false, &s(&["s:US | News"])).unwrap();
+        assert!(hidden.indices.is_empty());
+        assert!(hidden.categories.is_empty());
     }
 }

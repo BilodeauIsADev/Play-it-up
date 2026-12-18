@@ -198,6 +198,9 @@ pub struct Mpv {
     inner: Arc<Shared>,
 }
 
+/// Default User-Agent sent to IPTV servers (many reject mpv's default).
+pub const DEFAULT_UA: &str = "VLC/3.0.20 LibVLC/3.0.20";
+
 pub struct Options<'a> {
     pub own_window: bool,
     pub fullscreen: bool,
@@ -347,7 +350,7 @@ impl Mpv {
             ("demuxer-max-back-bytes", "16MiB"),
             ("network-timeout", "20"),
             // Many IPTV panels reject mpv's default user agent.
-            ("user-agent", "VLC/3.0.20 LibVLC/3.0.20"),
+            ("user-agent", DEFAULT_UA),
             ("volume", &volume),
             ("sid", opts.sid),
             ("sub-scale", opts.sub_scale),

@@ -9,4 +9,5 @@ pub mod safe_storage;
 pub mod store;
 pub mod updater;
 pub mod url;
+pub mod xmltv;
 pub mod xtream;

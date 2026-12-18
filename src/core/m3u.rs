@@ -110,6 +110,7 @@ pub fn parse_m3u(text: &str, source_id: &str) -> Catalog {
             group_id: p.group.filter(|g| !g.is_empty()),
             url: url.as_deref().unwrap_or(line),
             plot: None,
+            epg_channel_id: p.epg_channel_id,
             number: p.number,
             catchup_days: None,
             year: 0,

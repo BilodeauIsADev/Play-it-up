@@ -113,6 +113,7 @@ struct UpdateState {
     notes: String,
     url: String,
     name: String,
+    expected_hash: Option<updater::ExpectedHash>,
     path: Option<PathBuf>,
     progress: f32,
 }
@@ -161,6 +162,7 @@ struct State {
     cat_query: [String; 3],
     sort: i32,
     favorites: HashSet<String>,
+    favorite_items: HashMap<String, Channel>,
     recent: Vec<Channel>,
     progress: HashMap<String, Progress>,
     /// When progress was last saved (ms), to save every half minute while playing.
@@ -174,6 +176,18 @@ struct State {
     movie: Option<MovieState>,
     /// The episodes of the show being played, in order, for previous/next and autoplay.
     queue: Vec<Channel>,
+    /// Currently playing live channel (for last-channel toggle and auto-reconnect).
+    current_live: Option<Channel>,
+    /// Previously watched live channel for quick back-and-forth (`L`).
+    last_live: Option<Channel>,
+    /// True while playing a catch-up (timeshift) recording rather than live broadcast.
+    playing_catchup: bool,
+    /// Consecutive live reconnect attempts for the current stream.
+    reconnect_tries: u8,
+    /// Bumped on every play/stop so delayed reconnect timers ignore stale streams.
+    play_seq: u64,
+    /// Hours offset from current time in the Live TV guide (for catch-up browsing).
+    guide_offset_hours: i32,
     /// Per source: (message, ok, busy).
     status: HashMap<String, (String, bool, bool)>,
     update: UpdateState,
@@ -287,11 +301,19 @@ fn bump(weak: &slint::Weak<AppWindow>, f: impl Fn(&App) -> i32 + 'static, set: i
     }
 }
 
-/// The top bar's Sort: 0 keeps the provider's order, 1 A–Z, 2 Z–A.
+/// Sort modes: 0 provider, 1 A–Z, 2 Z–A, 3 newest year, 4 highest rating.
 fn sort_items(items: &mut [Item], sort: i32) {
     match sort {
         1 => items.sort_by_cached_key(|i| i.title.to_lowercase()),
         2 => items.sort_by_cached_key(|i| std::cmp::Reverse(i.title.to_lowercase())),
+        3 => items.sort_by_cached_key(|i| {
+            let y = i.sub.trim().get(..4).and_then(|s| s.parse::<u16>().ok()).unwrap_or(0);
+            (std::cmp::Reverse(y), i.title.to_lowercase())
+        }),
+        4 => items.sort_by_cached_key(|i| {
+            let r = i.rating.trim().parse::<f32>().map_or(0u16, |v| (v * 10.0).round() as u16);
+            (std::cmp::Reverse(r), i.title.to_lowercase())
+        }),
         _ => {}
     }
 }
@@ -391,6 +413,7 @@ impl Ctl {
         let settings = store.settings();
         let st = State {
             favorites: store.favorites().into_iter().collect(),
+            favorite_items: store.favorite_items(),
             recent: store.recent(),
             progress: store.progress(),
             sort: settings.default_sort.to_i32(),
@@ -461,8 +484,13 @@ impl Ctl {
             let mut out = Vec::new();
             with(|c| {
                 let now = now_ms();
-                let clock_24h = c.st.borrow().settings.clock_24h;
-                out = views::programs(&c.epg_for(&id), views::guide_start(now), now, clock_24h);
+                let (clock_24h, offset_h, catchup_days) = {
+                    let st = c.st.borrow();
+                    let cd = st.find_kind(0, &id).and_then(|e| e.catchup_days());
+                    (st.settings.clock_24h, st.guide_offset_hours, cd)
+                };
+                let start = views::guide_start(now) + (offset_h as i64) * 3_600_000;
+                out = views::programs(&c.epg_for(&id), start, now, clock_24h, catchup_days);
             });
             model(out)
         });
@@ -474,6 +502,12 @@ impl Ctl {
             });
             out
         });
+        a.on_shift_guide(|delta| with(|c| c.shift_guide(delta)));
+        a.on_play_catchup(|id, slot| with(|c| c.play_catchup(&id, &slot)));
+        a.on_hide_category(|name| with(|c| c.hide_category(&name)));
+        a.on_cycle_source(|| with(|c| c.cycle_source()));
+        a.on_mark_watched(|id, watched| with(|c| c.mark_watched(&id, watched)));
+        a.on_remove_continue(|id| with(|c| c.remove_continue(&id)));
         a.on_is_fav(|id, _| {
             let mut on = false;
             with(|c| on = c.st.borrow().favorites.contains(id.as_str()));
@@ -501,7 +535,7 @@ impl Ctl {
             with(|c| {
                 let sort = {
                     let mut st = c.st.borrow_mut();
-                    st.sort = (st.sort + 1) % 3;
+                    st.sort = (st.sort + 1) % 5;
                     st.sort
                 };
                 if let Some(w) = c.w() {
@@ -557,8 +591,12 @@ impl Ctl {
         p.on_seek(|v| with(|c| c.player.seek(v)));
         p.on_seek_by(|v| with(|c| c.player.seek_by(v)));
         p.on_set_volume(|v| with(|c| c.player.set_volume(v)));
+        p.on_set_speed(|v| with(|c| c.player.set_speed(v)));
+        p.on_set_audio_delay(|v| with(|c| c.player.set_audio_delay(v)));
+        p.on_set_sub_delay(|v| with(|c| c.player.set_sub_delay(v)));
         p.on_toggle_mute(|| with(|c| c.player.toggle_mute()));
         p.on_toggle_subs(|| with(|c| c.player.toggle_subs()));
+        p.on_swap_last_channel(|| with(|c| c.swap_last_channel()));
         p.on_set_fullscreen(|on| with(|c| c.player.set_fullscreen(on)));
         p.on_minimize(|| {
             with(|c| {
@@ -586,9 +624,26 @@ impl Ctl {
         let s = w.global::<Prefs>();
         s.on_save_source(|| with(|c| c.save_source()));
         s.on_edit_source(|id| with(|c| c.edit_source(&id)));
+        s.on_use_source(|id| with(|c| c.use_source(&id)));
         s.on_test_source(|id| with(|c| c.test_source(id.to_string())));
         s.on_refresh_source(|id| with(|c| c.refresh_source(id.to_string())));
         s.on_remove_source(|id| with(|c| c.remove_source(&id)));
+        s.on_browse_m3u(|| {
+            std::thread::spawn(|| {
+                let pick = rfd::FileDialog::new()
+                    .set_title("Choose M3U playlist")
+                    .add_filter("M3U Playlists", &["m3u", "m3u8"])
+                    .pick_file();
+                if let Some(path) = pick {
+                    let path = path.display().to_string();
+                    ui(move |c| {
+                        if let Some(w) = c.w() {
+                            w.global::<Prefs>().set_form_url(path.into());
+                        }
+                    });
+                }
+            });
+        });
         s.on_set_password(|id, pw| with(|c| c.set_password(id.to_string(), pw.to_string())));
         s.on_set_subtitles(|i| {
             with(|c| {
@@ -646,6 +701,13 @@ impl Ctl {
             })
         });
         s.on_set_autoplay_next(|on| with(|c| c.edit_settings(|s| s.autoplay_next = on)));
+        s.on_set_live_format(|i| {
+            with(|c| {
+                let fmt = if i == 1 { LiveFormat::Ts } else { LiveFormat::Hls };
+                c.edit_settings(|s| s.live_format = fmt);
+            })
+        });
+        s.on_set_live_auto_reconnect(|on| with(|c| c.edit_settings(|s| s.live_auto_reconnect = on)));
         s.on_set_start_page(|i| {
             with(|c| {
                 let page = [StartPage::Home, StartPage::Live, StartPage::Movies, StartPage::Shows, StartPage::Favorites][i.clamp(0, 4) as usize];
@@ -683,6 +745,25 @@ impl Ctl {
             with(|c| {
                 c.edit_settings(|s| s.clean_titles = on);
                 c.rebuild_all();
+            })
+        });
+        s.on_set_hide_adult(|on| {
+            with(|c| {
+                c.edit_filter(|s| s.hide_adult = on);
+            })
+        });
+        s.on_unhide_category(|key| {
+            with(|c| {
+                c.edit_filter(|s| s.hidden_categories.retain(|h| h != key.as_str()));
+            })
+        });
+        s.on_clear_hidden_categories(|| {
+            with(|c| {
+                let prefix = c.st.borrow().active.as_ref().map(|a| format!("{}:", a.id));
+                c.edit_filter(|s| match prefix.as_deref() {
+                    Some(p) => s.hidden_categories.retain(|h| !h.starts_with(p)),
+                    None => s.hidden_categories.clear(),
+                });
             })
         });
         s.on_set_hwdec(|i| {
@@ -779,6 +860,9 @@ impl Ctl {
         if let Some(ch) = st.queue.iter().chain(&st.recent).find(|c| c.id == id) {
             return Some(ch.clone());
         }
+        if let Some(ch) = st.favorite_items.get(id) {
+            return Some(ch.clone());
+        }
         if let Some(m) = st.movie.as_ref().filter(|m| m.movie.id == id) {
             return Some(m.movie.clone());
         }
@@ -786,14 +870,20 @@ impl Ctl {
         info.episodes.values().flatten().find(|e| e.channel.id == id).map(|e| e.channel.clone())
     }
 
-    /// Guide entries for a live channel of the active Xtream source (empty otherwise).
+    /// Guide entries for a live channel (XMLTV when `epg_url` is set, else Xtream short_epg).
     fn epg_for(&self, id: &str) -> Rc<Vec<EpgEntry>> {
         if id.is_empty() {
             return Rc::default();
         }
         let input = || {
             let st = self.st.borrow();
-            if !st.active.as_ref().is_some_and(Source::is_xtream) {
+            let active = st.active.as_ref()?;
+            let has_epg_url = match &active.spec {
+                SourceSpec::Xtream { epg_url, .. } | SourceSpec::M3uUrl { epg_url, .. } | SourceSpec::M3uFile { epg_url, .. } => {
+                    epg_url.as_deref().is_some_and(|u| !u.trim().is_empty())
+                }
+            };
+            if !active.is_xtream() && !has_epg_url {
                 return None;
             }
             st.find_kind(0, id).map(EntryRef::to_channel)
@@ -846,30 +936,64 @@ impl Ctl {
     }
 
     fn play(&self, ch: Channel) {
-        let Some(url) = self.catalogs.stream_url(&ch) else { return };
+        let live_format = self.st.borrow().settings.live_format;
+        let Some(url) = self.catalogs.stream_url(&ch, live_format) else { return };
+        self.play_with_url(ch, &url, false, None);
+    }
+
+    fn play_with_url(&self, ch: Channel, url: &str, is_catchup: bool, title_override: Option<String>) {
         // Keep where the previous title got to before switching.
         self.save_progress();
-        self.store.push_recent(ch.clone());
+        if !is_catchup {
+            self.store.push_recent(ch.clone());
+        }
         let was_full = self.w().is_some_and(|w| {
             let p = w.global::<crate::Player>();
             p.get_active() && !p.get_mini()
         });
-        let live = ch.kind == StreamKind::Live;
-        let (start, clean, default_subs, start_fullscreen, own_window) = {
+        let live = ch.kind == StreamKind::Live && !is_catchup;
+        let ua = self.catalogs.stream_user_agent(&ch);
+        let (start, clean, default_subs, start_fullscreen, own_window, has_last) = {
             let mut st = self.st.borrow_mut();
-            st.recent = self.store.recent();
+            st.play_seq += 1;
+            st.reconnect_tries = 0;
+            st.playing_catchup = is_catchup;
+            if live {
+                if let Some(prev) = st.current_live.take()
+                    && prev.id != ch.id
+                {
+                    st.last_live = Some(prev);
+                }
+                st.current_live = Some(ch.clone());
+            } else if !is_catchup {
+                st.current_live = None;
+            }
+            if !is_catchup {
+                st.recent = self.store.recent();
+            }
             if !st.queue.iter().any(|q| q.id == ch.id) {
                 st.queue.clear();
             }
             st.saved_at = now_ms();
-            let start = if live || !st.settings.resume_playback {
+            let start = if live || is_catchup || !st.settings.resume_playback {
                 None
             } else {
                 st.progress.get(&ch.id).and_then(Progress::resume_at)
             };
-            (start, st.settings.clean_titles, st.settings.subtitles, st.settings.start_fullscreen, st.settings.own_window)
+            (
+                start,
+                st.settings.clean_titles,
+                st.settings.subtitles,
+                st.settings.start_fullscreen,
+                st.settings.own_window,
+                st.last_live.is_some(),
+            )
         };
-        self.player.play(views::item(&ch, clean), &url, live, start, default_subs);
+        let mut item = views::item(&ch, clean);
+        if let Some(t) = title_override {
+            item.title = t.into();
+        }
+        self.player.play(item, url, live, start, default_subs, ua.as_deref());
         if !was_full && start_fullscreen && !own_window {
             self.player.set_fullscreen(true);
         }
@@ -910,10 +1034,56 @@ impl Ctl {
             pl.set_episodes(at.is_some());
             pl.set_has_prev(at.is_some_and(|i| i > 0));
             pl.set_has_next(at.is_some_and(|i| i + 1 < st.queue.len()));
+            pl.set_has_last(has_last);
             drop(st);
             w.invoke_focus_keys();
         }
         self.rebuild_home();
+    }
+
+    fn play_catchup(&self, channel_id: &str, slot: &str) {
+        let Some((s, e)) = slot.split_once(':') else { return };
+        let (Ok(start_ms), Ok(end_ms)) = (s.parse::<i64>(), e.parse::<i64>()) else { return };
+        let Some(ch) = self.lookup(channel_id, Some(0)) else { return };
+        let live_format = self.st.borrow().settings.live_format;
+        let Some(url) = self.catalogs.catchup_url(&ch, start_ms, end_ms, live_format) else { return };
+        let prog_title = self
+            .epg_for(channel_id)
+            .iter()
+            .find(|p| p.start == start_ms && p.end == end_ms)
+            .map(|p| format!("{} · {}", p.title, ch.name));
+        self.play_with_url(ch, &url, true, prog_title);
+    }
+
+    fn swap_last_channel(&self) {
+        let target = self.st.borrow().last_live.clone();
+        if let Some(ch) = target {
+            self.play(ch);
+        }
+    }
+
+    fn mark_watched(&self, id: &str, watched: bool) {
+        if watched {
+            let dur = self.st.borrow().progress.get(id).map_or(1.0, |p| p.dur.max(1.0));
+            self.write_progress(id, dur, dur, false);
+        } else {
+            self.st.borrow_mut().progress.remove(id);
+            let store = self.store.clone();
+            let id = id.to_string();
+            std::thread::spawn(move || store.remove_progress(&id));
+        }
+        self.rebuild_watched();
+    }
+
+    fn remove_continue(&self, id: &str) {
+        self.store.remove_recent(id);
+        self.store.remove_progress(id);
+        {
+            let mut st = self.st.borrow_mut();
+            st.recent.retain(|c| c.id != id);
+            st.progress.remove(id);
+        }
+        self.rebuild_watched();
     }
 
     fn play_episode(&self, id: &str) {
@@ -972,6 +1142,13 @@ impl Ctl {
     fn stop(&self) {
         self.save_progress();
         self.persist_volume_if_remembered();
+        {
+            let mut st = self.st.borrow_mut();
+            st.play_seq += 1;
+            st.reconnect_tries = 0;
+            st.playing_catchup = false;
+            st.current_live = None;
+        }
         self.player.stop();
         self.apply_pending_mpv_restart();
         self.rebuild_watched();
@@ -1069,11 +1246,65 @@ impl Ctl {
             st.volume_dirty = true;
         }
         let tick = matches!(e, player::Event::Position(_));
+        let ended_live = matches!(e, player::Event::Ended { .. })
+            && self.w().is_some_and(|w| {
+                let p = w.global::<crate::Player>();
+                p.get_active() && p.get_live()
+            });
+        if tick {
+            self.st.borrow_mut().reconnect_tries = 0;
+        }
         if self.player.handle(e) {
             self.finished();
+        } else if ended_live {
+            self.maybe_reconnect_live();
         } else if tick && now_ms() - self.st.borrow().saved_at > 30_000 {
             self.save_progress();
         }
+    }
+
+    fn maybe_reconnect_live(&self) {
+        const DELAYS_MS: [u64; 3] = [1500, 3000, 5000];
+        let retry = {
+            let mut st = self.st.borrow_mut();
+            if !st.settings.live_auto_reconnect || st.playing_catchup || st.reconnect_tries as usize >= DELAYS_MS.len() {
+                None
+            } else if let Some(ch) = st.current_live.clone() {
+                let attempt = st.reconnect_tries;
+                st.reconnect_tries += 1;
+                Some((st.play_seq, DELAYS_MS[attempt as usize], attempt + 1, ch))
+            } else {
+                None
+            }
+        };
+        let Some((seq, delay_ms, attempt, ch)) = retry else { return };
+        if let Some(w) = self.w() {
+            let p = w.global::<crate::Player>();
+            p.set_error("".into());
+            p.set_buffering(true);
+        }
+        let catalogs = self.catalogs.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            ui(move |c| {
+                let (live_format, still_same) = {
+                    let st = c.st.borrow();
+                    let active = c.w().is_some_and(|w| w.global::<crate::Player>().get_active());
+                    (st.settings.live_format, active && st.play_seq == seq && st.current_live.as_ref().is_some_and(|cur| cur.id == ch.id))
+                };
+                if !still_same {
+                    return;
+                }
+                let Some(url) = catalogs.stream_url(&ch, live_format) else { return };
+                let ua = catalogs.stream_user_agent(&ch);
+                let (clean, default_subs) = {
+                    let st = c.st.borrow();
+                    (st.settings.clean_titles, st.settings.subtitles)
+                };
+                eprintln!("live reconnect attempt {attempt} for {}", ch.name);
+                c.player.play(views::item(&ch, clean), &url, true, None, default_subs, ua.as_deref());
+            });
+        });
     }
 
     /// A movie or episode played to the end: mark it watched and go on to the next episode.
@@ -1103,13 +1334,18 @@ impl Ctl {
     }
 
     fn toggle_fav(&self, id: &str) {
-        let on = self.store.toggle_favorite(id);
+        let meta = self.lookup(id, None);
+        let on = self.store.toggle_favorite_with(id, meta.clone());
         {
             let mut st = self.st.borrow_mut();
             if on {
                 st.favorites.insert(id.to_string());
+                if let Some(ch) = meta {
+                    st.favorite_items.insert(id.to_string(), ch);
+                }
             } else {
                 st.favorites.remove(id);
+                st.favorite_items.remove(id);
             }
         }
         if let Some(w) = self.w() {
@@ -1122,7 +1358,7 @@ impl Ctl {
 
     fn open_movie(&self, movie: Channel) {
         let (source, vod_id, id) = (movie.source_id.clone(), movie.provider_id.clone(), movie.id.clone());
-        let xtream = self.st.borrow().active.as_ref().is_some_and(Source::is_xtream);
+        let xtream = self.store.source(&source).is_some_and(|s| s.is_xtream());
         self.st.borrow_mut().movie = Some(MovieState { movie, info: None, loading: xtream });
         self.rebuild_movie();
         if !xtream {
@@ -1172,23 +1408,30 @@ impl Ctl {
 
     fn refresh_sources(&self) {
         let sources = self.store.sources();
-        let first = sources.first().cloned();
+        let selected_id = self.st.borrow().settings.active_source_id.clone();
+        let target = selected_id
+            .as_deref()
+            .and_then(|id| sources.iter().find(|s| s.id == id))
+            .or_else(|| sources.first())
+            .cloned();
         let changed = {
             let mut st = self.st.borrow_mut();
-            let changed = st.active.as_ref().map(|s| (&s.id, &s.spec)) != first.as_ref().map(|s| (&s.id, &s.spec));
+            let changed = st.active.as_ref().map(|s| (&s.id, &s.spec)) != target.as_ref().map(|s| (&s.id, &s.spec));
             st.sources = sources;
             if changed {
                 st.generation += 1;
-                st.active = first;
+                st.active = target;
                 st.raw = Default::default();
                 st.shown = Default::default();
                 st.fallback = Default::default();
                 st.live_order = None;
                 st.errors = Default::default();
                 st.cats = Default::default();
+                st.cat_ids = Default::default();
                 st.cat_query = Default::default();
                 st.spotlight = None;
                 st.featured = Default::default();
+                st.guide_offset_hours = 0;
             }
             changed
         };
@@ -1197,13 +1440,37 @@ impl Ctl {
             let a = w.global::<App>();
             a.set_has_sources(!st.sources.is_empty());
             a.set_has_xtream(st.active.as_ref().is_some_and(Source::is_xtream));
+            a.set_source_count(st.sources.len() as i32);
+            a.set_active_source_name(st.active.as_ref().map(|s| s.name.as_str()).unwrap_or_default().into());
+            a.set_guide_offset_hours(st.guide_offset_hours);
         }
         self.render_sources();
         if changed {
             self.reset_epg();
+            self.tick_inner(true);
             self.rebuild_all();
             self.load(0, false, true);
         }
+    }
+
+    fn use_source(&self, id: &str) {
+        if !self.st.borrow().sources.iter().any(|s| s.id == id) {
+            return;
+        }
+        self.edit_settings(|s| s.active_source_id = Some(id.to_string()));
+        self.refresh_sources();
+    }
+
+    fn cycle_source(&self) {
+        let next = {
+            let st = self.st.borrow();
+            if st.sources.len() < 2 {
+                return;
+            }
+            let cur = st.active.as_ref().and_then(|a| st.sources.iter().position(|s| s.id == a.id)).unwrap_or(0);
+            st.sources[(cur + 1) % st.sources.len()].id.clone()
+        };
+        self.use_source(&next);
     }
 
     /// Load one list of the active source; when `chain` is true, loads Live -> Movies -> Series
@@ -1272,10 +1539,10 @@ impl Ctl {
     fn edit_source(&self, id: &str) {
         let (Some(w), Some(src)) = (self.w(), self.store.source(id)) else { return };
         let p = w.global::<Prefs>();
-        let (kind, server, user, url, epg) = match src.spec {
-            SourceSpec::Xtream { server_url, username, epg_url, .. } => (0, server_url, username, String::new(), epg_url),
-            SourceSpec::M3uUrl { url, epg_url, .. } => (1, String::new(), String::new(), url, epg_url),
-            SourceSpec::M3uFile { file_path, epg_url } => (1, String::new(), String::new(), file_path, epg_url),
+        let (kind, server, user, url, epg, ua) = match src.spec {
+            SourceSpec::Xtream { server_url, username, epg_url, .. } => (0, server_url, username, String::new(), epg_url, None),
+            SourceSpec::M3uUrl { url, epg_url, user_agent } => (1, String::new(), String::new(), url, epg_url, user_agent),
+            SourceSpec::M3uFile { file_path, epg_url } => (2, String::new(), String::new(), file_path, epg_url, None),
         };
         p.set_editing(id.into());
         p.set_form_kind(kind);
@@ -1285,6 +1552,7 @@ impl Ctl {
         p.set_form_pass("".into());
         p.set_form_url(url.into());
         p.set_form_epg(epg.unwrap_or_default().into());
+        p.set_form_ua(ua.unwrap_or_default().into());
         p.set_form_error("".into());
         p.set_adding(true);
     }
@@ -1295,22 +1563,26 @@ impl Ctl {
         let prefs = w.global::<Prefs>();
         let editing = prefs.get_editing().to_string();
         let existing = Some(editing.as_str()).filter(|e| !e.is_empty()).and_then(|id| self.store.source(id));
-        let file = matches!(existing.as_ref().map(|s| &s.spec), Some(SourceSpec::M3uFile { .. }));
-        let kind = match (prefs.get_form_kind(), file) {
-            (0, _) => "xtream",
-            (_, true) => "file",
+        let kind = match prefs.get_form_kind() {
+            0 => "xtream",
+            2 => "file",
             _ => "m3u",
         };
-        let (name, server, user, pass, url, epg) = (
+        let (name, server, user, pass, url, epg, ua) = (
             prefs.get_form_name().trim().to_string(),
             prefs.get_form_server().trim().trim_end_matches('/').to_string(),
             prefs.get_form_user().trim().to_string(),
             prefs.get_form_pass().to_string(),
             prefs.get_form_url().trim().to_string(),
             prefs.get_form_epg().trim().to_string(),
+            prefs.get_form_ua().trim().to_string(),
         );
         if let Err(e) = Self::validate(kind, &server, &user, &url) {
             prefs.set_form_error(e.into());
+            return;
+        }
+        if kind == "file" && url.is_empty() {
+            prefs.set_form_error("Choose an M3U playlist file.".into());
             return;
         }
         if kind == "xtream" && pass.is_empty() && !matches!(existing.as_ref().map(|s| &s.spec), Some(SourceSpec::Xtream { .. })) {
@@ -1318,13 +1590,14 @@ impl Ctl {
             return;
         }
         let epg_url = Some(epg).filter(|e| !e.is_empty());
+        let user_agent = Some(ua).filter(|u| !u.is_empty());
         let (spec, fallback) = match kind {
             "xtream" => {
                 let fallback = format!("{user} @ {server}");
                 (SourceSpec::Xtream { server_url: server, username: user, password: pass, epg_url }, fallback)
             }
             "file" => (SourceSpec::M3uFile { file_path: url.clone(), epg_url }, url),
-            _ => (SourceSpec::M3uUrl { url: url.clone(), epg_url, user_agent: None }, url),
+            _ => (SourceSpec::M3uUrl { url: url.clone(), epg_url, user_agent }, url),
         };
         let input = SourceInput { name: if name.is_empty() { fallback } else { name }, spec };
         prefs.set_form_error("".into());
@@ -1488,14 +1761,20 @@ impl Ctl {
 
     fn clear_cache(&self) {
         self.catalogs.clear_all();
+        self.images.clear();
+        images::clear_disk_cache();
         self.reset_epg();
+        if let Some(w) = self.w() {
+            let a = w.global::<App>();
+            a.set_image_epoch(a.get_image_epoch() + 1);
+        }
         let has_active = {
             let mut st = self.st.borrow_mut();
             let active = st.active.is_some();
             st.data_status = if active {
-                "Cached data cleared. Reloading active source…".into()
+                "Cached catalogs, guide and artwork cleared. Reloading active source…".into()
             } else {
-                "Cached data cleared.".into()
+                "Cached catalogs, guide and artwork cleared.".into()
             };
             active
         };
@@ -1572,11 +1851,11 @@ impl Ctl {
                     let u = &mut st.update;
                     u.state = 0;
                     match res {
-                        Ok(UpdateCheck::Available { version, notes, asset_url, asset_name }) => {
+                        Ok(UpdateCheck::Available { version, notes, asset_url, asset_name, expected_hash }) => {
                             u.state = 2;
                             u.message = format!("Version {version} is available.");
                             u.notes = plain_text(&notes);
-                            (u.version, u.url, u.name) = (version, asset_url, asset_name);
+                            (u.version, u.url, u.name, u.expected_hash) = (version, asset_url, asset_name, expected_hash);
                         }
                         Ok(UpdateCheck::UpToDate { latest }) => {
                             u.message = match latest {
@@ -1602,17 +1881,17 @@ impl Ctl {
     }
 
     fn download_update(&self) {
-        let (url, name) = {
+        let (url, name, expected_hash) = {
             let mut st = self.st.borrow_mut();
             st.update.state = 3;
             st.update.progress = 0.0;
             st.update.message = "Downloading…".into();
-            (st.update.url.clone(), st.update.name.clone())
+            (st.update.url.clone(), st.update.name.clone(), st.update.expected_hash.clone())
         };
         self.render_prefs();
         std::thread::spawn(move || {
             let mut last = 0.0f32;
-            let res = updater::download(&url, &name, &mut |done, total| {
+            let res = updater::download(&url, &name, expected_hash.as_ref(), &mut |done, total| {
                 let p = total.map_or(0.0, |t| done as f32 / t.max(1) as f32);
                 if p - last >= 0.01 {
                     last = p;
@@ -1672,12 +1951,46 @@ impl Ctl {
         if !force && a.get_clock() == minute {
             return;
         }
-        let clock_24h = self.st.borrow().settings.clock_24h;
-        let start = views::guide_start(now);
+        let (clock_24h, offset_h) = {
+            let st = self.st.borrow();
+            (st.settings.clock_24h, st.guide_offset_hours)
+        };
+        let start = views::guide_start(now) + (offset_h as i64) * 3_600_000;
         a.set_clock(minute);
         a.set_guide_times(model(views::guide_times(start, clock_24h)));
         a.set_guide_now((now - start) as f32 / views::GUIDE_SPAN_MS as f32);
         a.set_guide_now_text(views::hhmm(now, clock_24h).into());
+        a.set_guide_offset_hours(offset_h);
+    }
+
+    fn shift_guide(&self, delta_hours: i32) {
+        {
+            let mut st = self.st.borrow_mut();
+            st.guide_offset_hours = if delta_hours == 0 {
+                0
+            } else {
+                (st.guide_offset_hours + delta_hours).clamp(-48, 12)
+            };
+        }
+        self.tick_inner(true);
+        if let Some(w) = self.w() {
+            let a = w.global::<App>();
+            a.set_guide_epoch(a.get_guide_epoch() + 1);
+        }
+    }
+
+    fn hide_category(&self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(src_id) = self.st.borrow().active.as_ref().map(|s| s.id.clone()) else { return };
+        let key = format!("{src_id}:{trimmed}");
+        self.edit_filter(|s| {
+            if !s.hidden_categories.iter().any(|h| h == &key) {
+                s.hidden_categories.push(key);
+            }
+        });
     }
 
     fn rebuild_all(&self) {
@@ -1771,6 +2084,14 @@ impl Ctl {
             match st.sort {
                 1 => v.sort_by_cached_key(name),
                 2 => v.sort_by_cached_key(|i| std::cmp::Reverse(name(i))),
+                3 if !live => v.sort_by_cached_key(|i| {
+                    let y = raw.get(*i as usize).and_then(|e| e.year()).unwrap_or(0);
+                    (std::cmp::Reverse(y), name(i))
+                }),
+                4 if !live => v.sort_by_cached_key(|i| {
+                    let r = raw.get(*i as usize).and_then(|e| e.rating_x10()).unwrap_or(0);
+                    (std::cmp::Reverse(r), name(i))
+                }),
                 _ => {}
             }
             v.shrink_to_fit();
@@ -1938,7 +2259,7 @@ impl Ctl {
                     .find_kind(r.kind as usize, &r.id)
                     .map(|e| views::item_entry(e, clean))
                     .unwrap_or_else(|| views::item(r, clean));
-                Item { progress: st.watched(&r.id), ..base }
+                Item { progress: st.watched(&r.id), continuing: true, ..base }
             })
             .take(14)
             .collect();
@@ -2009,16 +2330,40 @@ impl Ctl {
         let Some(w) = self.w() else { return };
         let st = self.st.borrow();
         let clean = st.settings.clean_titles;
-        // Favorites ignore the country/language filter, like before.
-        let favs = |k: usize| -> Vec<Item> {
-            if st.favorites.is_empty() {
-                return Vec::new();
-            }
+        let active_id = st.active.as_ref().map(|s| s.id.as_str());
+        let source_name = |sid: &str| {
+            st.sources.iter().find(|s| s.id == sid).map(|s| s.name.as_str()).unwrap_or("Saved")
+        };
+        // Favorites ignore the country/language filter and include saved items from other sources.
+        let mut live = Vec::new();
+        let mut vod = Vec::new();
+        let mut seen = HashSet::new();
+        for k in 0..3 {
             let mut idxs: Vec<usize> = st.favorites.iter().filter_map(|id| st.raw[k].find_idx(id)).collect();
             idxs.sort_unstable();
-            idxs.into_iter().filter_map(|i| st.raw[k].get(i).map(|e| views::item_entry(e, clean))).collect()
-        };
-        let (mut live, mut vod) = (favs(0), [favs(1), favs(2)].concat());
+            for i in idxs {
+                if let Some(e) = st.raw[k].get(i) {
+                    let item = views::item_entry(e, clean);
+                    seen.insert(item.id.to_string());
+                    if k == 0 { live.push(item); } else { vod.push(item); }
+                }
+            }
+        }
+        // Include favorites saved from non-active sources (with a source badge).
+        for id in &st.favorites {
+            if seen.contains(id.as_str()) {
+                continue;
+            }
+            if let Some(ch) = st.favorite_items.get(id)
+                && st.sources.iter().any(|s| s.id == ch.source_id)
+            {
+                let mut item = views::item(ch, clean);
+                if active_id != Some(ch.source_id.as_str()) {
+                    item.source_tag = source_name(&ch.source_id).into();
+                }
+                if ch.kind == StreamKind::Live { live.push(item); } else { vod.push(item); }
+            }
+        }
         sort_items(&mut live, st.sort);
         sort_items(&mut vod, st.sort);
         let a = w.global::<App>();
@@ -2113,6 +2458,7 @@ impl Ctl {
                                 plot: e.plot.as_deref().unwrap_or_default().into(),
                                 art: e.image.as_deref().unwrap_or(&cover).into(),
                                 progress: st.watched(&e.channel.id),
+                                watched: st.progress.get(&e.channel.id).is_some_and(Progress::finished),
                             })
                             .collect::<Vec<_>>()
                     })
@@ -2181,8 +2527,10 @@ impl Ctl {
                 } else {
                     None
                 };
+                let watched = st.progress.get(&ch.id).is_some_and(Progress::finished);
                 let mut item = views::item(ch, st.settings.clean_titles);
                 item.progress = st.watched(&ch.id);
+                item.watched = watched;
                 Movie {
                     open: true,
                     item,
@@ -2192,6 +2540,7 @@ impl Ctl {
                     art: info.poster.or(ch.logo.clone()).unwrap_or_default().into(),
                     cta: resume.map_or("Play".to_string(), |t| format!("Resume from {}", views::clock(t))).into(),
                     resume: resume.is_some(),
+                    watched,
                     progress: st.watched(&ch.id),
                     loading: m.loading,
                 }
@@ -2203,6 +2552,7 @@ impl Ctl {
     fn render_sources(&self) {
         let Some(w) = self.w() else { return };
         let st = self.st.borrow();
+        let active_id = st.active.as_ref().map(|a| a.id.as_str());
         let rows: Vec<SourceRow> = st
             .sources
             .iter()
@@ -2210,7 +2560,7 @@ impl Ctl {
                 let (kind, sub, needs) = match &s.spec {
                     SourceSpec::Xtream { server_url, username, password, .. } => ("X", format!("{server_url} · {username}"), password.is_empty()),
                     SourceSpec::M3uUrl { url, .. } => ("M3U", url.clone(), false),
-                    SourceSpec::M3uFile { file_path, .. } => ("M3U", file_path.clone(), false),
+                    SourceSpec::M3uFile { file_path, .. } => ("FILE", file_path.clone(), false),
                 };
                 let (status, ok, busy) = st.status.get(&s.id).cloned().unwrap_or_default();
                 let warn = if self.store.password_in_file(&s.id) {
@@ -2226,6 +2576,7 @@ impl Ctl {
                     status: status.into(),
                     ok,
                     busy,
+                    active: active_id == Some(s.id.as_str()),
                     needs_password: needs,
                     warn: warn.into(),
                 }
@@ -2259,6 +2610,11 @@ impl Ctl {
         p.set_seek_step(seek_step_index(s.seek_secs));
         p.set_resume_playback(s.resume_playback);
         p.set_autoplay_next(s.autoplay_next);
+        p.set_live_format(match s.live_format {
+            LiveFormat::Hls => 0,
+            LiveFormat::Ts => 1,
+        });
+        p.set_live_auto_reconnect(s.live_auto_reconnect);
         w.global::<crate::Player>().set_seek_step(s.seek_secs.clamp(1, 300) as i32);
         // Interface
         p.set_start_page(match s.start_page {
@@ -2272,6 +2628,20 @@ impl Ctl {
         p.set_default_sort(s.default_sort.to_i32());
         p.set_clock_24h(s.clock_24h);
         p.set_clean_titles(s.clean_titles);
+        p.set_hide_adult(s.hide_adult);
+        let active_prefix = st.active.as_ref().map(|a| format!("{}:", a.id));
+        let hidden_for_active: Vec<Opt> = s
+            .hidden_categories
+            .iter()
+            .filter_map(|h| {
+                let label = match active_prefix.as_deref() {
+                    Some(p) => h.strip_prefix(p)?,
+                    None => h.as_str(),
+                };
+                Some(Opt { code: h.as_str().into(), label: label.into(), on: true })
+            })
+            .collect();
+        p.set_hidden_categories(model(hidden_for_active));
         // Player engine
         p.set_hwdec(match s.hardware_decoding {
             Hwdec::Auto => 0,
@@ -2341,16 +2711,23 @@ impl Ctl {
 }
 
 fn filter_kind(st: &mut State, k: usize) {
-    let filtered = filters::apply_content_filter(&st.raw[k], &st.settings.country_filter, &st.settings.language_filter);
+    let raw = &st.raw[k];
+    let filtered = filters::apply_content_filter(raw, &st.settings.country_filter, &st.settings.language_filter);
     st.filtered[k] = filtered.is_some();
     // Movie and show categories often name no country or language; an empty page helps no one.
-    st.fallback[k] = k > 0 && filtered.as_ref().is_some_and(|f| f.indices.is_empty()) && !st.raw[k].is_empty();
-    st.shown[k] = match filtered {
-        Some(f) if !st.fallback[k] => Shown {
+    st.fallback[k] = k > 0 && filtered.as_ref().is_some_and(|f| f.indices.is_empty()) && !raw.is_empty();
+    let base = match filtered {
+        Some(f) if !st.fallback[k] => Some(f),
+        _ => None,
+    };
+    let source_id = st.active.as_ref().map_or("", |s| s.id.as_str());
+    let final_filter = filters::apply_hidden_filter(raw, base, source_id, st.settings.hide_adult, &st.settings.hidden_categories);
+    st.shown[k] = match final_filter {
+        Some(f) => Shown {
             indices: Some(Arc::new(f.indices)),
             categories: Some(f.categories),
         },
-        _ => Shown::default(),
+        None => Shown::default(),
     };
 }
 

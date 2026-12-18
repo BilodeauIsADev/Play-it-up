@@ -7,6 +7,8 @@ component CatRow inherits Hit {
     in property <string> text;
     in property <string> count;
     in property <bool> on;
+    in property <bool> hideable;
+    callback hide-clicked();
     label: self.text;
     height: 40px;
     radius: 10px;
@@ -19,8 +21,8 @@ component CatRow inherits Hit {
 
     HorizontalLayout {
         padding-left: 14px;
-        padding-right: 14px;
-        spacing: 8px;
+        padding-right: root.hideable && root.hover ? 6px : 14px;
+        spacing: 6px;
         Text {
             text: root.text;
             color: root.on ? #fff : #f5f5f7c7;
@@ -36,6 +38,21 @@ component CatRow inherits Hit {
             font-size: 12px;
             vertical-alignment: center;
             horizontal-stretch: 0;
+        }
+
+        if root.hideable && root.hover: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            RoundBtn {
+                size: 24px;
+                icon-size: 12px;
+                glass: false;
+                icon: Icons.close;
+                label: "Hide category";
+                clicked => {
+                    root.hide-clicked();
+                }
+            }
         }
     }
 }
@@ -90,6 +107,10 @@ export component CatList inherits VerticalLayout {
             text: c.name;
             count: c.count;
             on: i == root.data.cat;
+            hideable: c.id != "";
+            hide-clicked => {
+                App.hide-category(c.name);
+            }
             clicked => {
                 root.picked();
                 App.pick-cat(root.page, i);
@@ -101,14 +122,25 @@ export component CatList inherits VerticalLayout {
 component ProgramBlock inherits Rectangle {
     in property <Program> p;
     in property <bool> sel;
+    callback catchup-clicked(string);
+    private property <bool> catchup-hover;
     border-radius: 10px;
     // Only active programmes have a clipped progress fill; skipping clip on others avoids an offscreen FBO per block.
     clip: root.p.now;
-    background: root.sel ? Theme.ink : root.p.now ? #ffffff24 : Theme.faint;
+    background: root.sel ? Theme.ink : root.p.now ? #ffffff24 : root.p.catchup && root.catchup-hover ? #ffffff20 : Theme.faint;
     if root.p.now: Rectangle {
         x: 0;
         width: root.width * root.p.done;
         background: root.sel ? #00000014 : Theme.line;
+    }
+    if root.p.catchup: TouchArea {
+        mouse-cursor: pointer;
+        changed has-hover => {
+            root.catchup-hover = self.has-hover;
+        }
+        clicked => {
+            root.catchup-clicked(root.p.slot);
+        }
     }
     VerticalLayout {
         padding-left: 12px;
@@ -116,15 +148,15 @@ component ProgramBlock inherits Rectangle {
         alignment: center;
         Text {
             text: root.p.title;
-            color: root.sel ? #000 : root.p.now ? #fff : #f5f5f7db;
+            color: root.sel ? #000 : root.p.now ? #fff : root.p.past && !root.p.catchup ? Theme.ink4 : #f5f5f7db;
             font-size: 13px;
             font-weight: 600;
             overflow: elide;
         }
 
         if root.p.time != "": Text {
-            text: root.p.time;
-            color: root.sel ? #0000009e : Theme.ink4;
+            text: root.p.catchup ? root.p.time + " · Catch-up" : root.p.time;
+            color: root.sel ? #0000009e : root.p.catchup ? #30d158 : Theme.ink4;
             font-size: 11px;
             font-weight: 500;
             overflow: elide;
@@ -140,6 +172,7 @@ export component GuideRow inherits Hit {
     private property <string> chan-id: root.item.id;
     private property <int> clock: App.clock;
     private property <int> reset: App.epg-reset;
+    private property <int> ge: App.guide-epoch;
     // Unsubscribe from `App.epg-epoch` once this channel's programmes have arrived.
     private property <int> poll: (root.chan-id != "" && root.progs.length == 0) ? App.epg-epoch : -1;
     private property <length> tl: self.width - self.chan-w;
@@ -161,6 +194,9 @@ export component GuideRow inherits Hit {
         root.refresh(true);
     }
     changed reset => {
+        root.refresh(true);
+    }
+    changed ge => {
         root.refresh(true);
     }
     changed poll => {
@@ -222,6 +258,9 @@ export component GuideRow inherits Hit {
         height: root.height - 18px;
         p: p;
         sel: root.sel && p.now;
+        catchup-clicked(slot) => {
+            App.play-catchup(root.item.id, slot);
+        }
     }
     if root.progs.length == 0: ProgramBlock {
         x: root.chan-w;
@@ -368,6 +407,46 @@ export component LivePage inherits Rectangle {
                         y: 39px;
                         height: 1px;
                         background: Theme.line;
+                    }
+
+                    // Guide window controls (earlier for catch-up, back to now, later).
+                    HorizontalLayout {
+                        x: 8px;
+                        y: 6px;
+                        width: root.chan-w - 16px;
+                        height: 28px;
+                        spacing: 4px;
+                        alignment: start;
+                        RoundBtn {
+                            size: 28px;
+                            icon-size: 14px;
+                            glass: false;
+                            icon: Icons.back;
+                            label: "Earlier (2h)";
+                            clicked => {
+                                App.shift-guide(-2);
+                            }
+                        }
+
+                        if App.guide-offset-hours != 0: Btn {
+                            text: "Now";
+                            primary: false;
+                            height: 26px;
+                            clicked => {
+                                App.shift-guide(0);
+                            }
+                        }
+
+                        RoundBtn {
+                            size: 28px;
+                            icon-size: 14px;
+                            glass: false;
+                            icon: Icons.right;
+                            label: "Later (2h)";
+                            clicked => {
+                                App.shift-guide(2);
+                            }
+                        }
                     }
 
                     for t[i] in App.guide-times: Text {

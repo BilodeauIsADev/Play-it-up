@@ -3752,12 +3752,13 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "play-it-up"
-version = "0.4.4"
+version = "0.4.5"
 dependencies = [
  "aws-lc-rs",
  "base64",
  "chrono",
  "dirs",
+ "flate2",
  "glow",
  "image",
  "keyring",

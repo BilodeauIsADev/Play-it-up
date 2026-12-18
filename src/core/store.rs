@@ -29,6 +29,10 @@ pub(crate) fn now_ms() -> i64 {
 struct State {
     sources: Vec<Source>,
     favorites: Vec<String>,
+    /// Lightweight metadata for favorites so cross-source favorites stay visible.
+    /// Xtream stream URLs are always blanked before saving.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    favorite_items: HashMap<String, Channel>,
     settings: Settings,
     recent: Vec<Channel>,
     /// Watch position per movie/episode id.
@@ -165,7 +169,7 @@ impl Store {
             // Before 0.4.1, Xtream stream URLs (with the password) were saved with each recent.
             let xtream: HashSet<String> = state.sources.iter().filter(|s| s.is_xtream()).map(|s| s.id.clone()).collect();
             let mut scrubbed = false;
-            for ch in state.recent.iter_mut().filter(|c| !c.url.is_empty() && xtream.contains(&c.source_id)) {
+            for ch in state.recent.iter_mut().chain(state.favorite_items.values_mut()).filter(|c| !c.url.is_empty() && xtream.contains(&c.source_id)) {
                 ch.url.clear();
                 scrubbed = true;
             }
@@ -219,6 +223,8 @@ impl Store {
         struct SaveState<'a> {
             sources: &'a [Source],
             favorites: &'a [String],
+            #[serde(skip_serializing_if = "HashMap::is_empty")]
+            favorite_items: &'a HashMap<String, Channel>,
             settings: &'a Settings,
             recent: &'a [Channel],
             progress: &'a HashMap<String, Progress>,
@@ -226,6 +232,7 @@ impl Store {
         let out = SaveState {
             sources: &sources,
             favorites: &inner.state.favorites,
+            favorite_items: &inner.state.favorite_items,
             settings: &inner.state.settings,
             recent: &inner.state.recent,
             progress: &inner.state.progress,
@@ -349,6 +356,10 @@ impl Store {
     pub fn remove_source(&self, id: &str) {
         let mut g = self.lock();
         g.state.sources.retain(|s| s.id != id);
+        g.state.favorite_items.retain(|_, ch| ch.source_id != id);
+        if g.state.settings.active_source_id.as_deref() == Some(id) {
+            g.state.settings.active_source_id = None;
+        }
         g.in_keyring.remove(id);
         self.keyring_delete(id);
         self.save(&g);
@@ -362,17 +373,33 @@ impl Store {
         self.lock().state.favorites.clone()
     }
 
-    /// Returns the new state (true = now a favorite).
+    pub fn favorite_items(&self) -> HashMap<String, Channel> {
+        self.lock().state.favorite_items.clone()
+    }
+
+    /// Toggle favorite status; saves display metadata (with Xtream URLs stripped) for cross-source favorites.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn toggle_favorite(&self, id: &str) -> bool {
+        self.toggle_favorite_with(id, None)
+    }
+
+    pub fn toggle_favorite_with(&self, id: &str, meta: Option<Channel>) -> bool {
         let mut g = self.lock();
-        let favs = &mut g.state.favorites;
-        let now_fav = match favs.iter().position(|f| f == id) {
+        let is_xtream = meta.as_ref().is_some_and(|ch| g.state.sources.iter().any(|s| s.id == ch.source_id && s.is_xtream()));
+        let now_fav = match g.state.favorites.iter().position(|f| f == id) {
             Some(i) => {
-                favs.remove(i);
+                g.state.favorites.remove(i);
+                g.state.favorite_items.remove(id);
                 false
             }
             None => {
-                favs.push(id.to_string());
+                g.state.favorites.push(id.to_string());
+                if let Some(mut ch) = meta {
+                    if is_xtream {
+                        ch.url.clear();
+                    }
+                    g.state.favorite_items.insert(id.to_string(), ch);
+                }
                 true
             }
         };
@@ -407,6 +434,12 @@ impl Store {
         self.save(&g);
     }
 
+    pub fn remove_recent(&self, id: &str) {
+        let mut g = self.lock();
+        g.state.recent.retain(|c| c.id != id);
+        self.save(&g);
+    }
+
     // ---------- Watch progress ----------
 
     pub fn progress(&self) -> HashMap<String, Progress> {
@@ -424,6 +457,12 @@ impl Store {
                 map.remove(&k);
             }
         }
+        self.save(&g);
+    }
+
+    pub fn remove_progress(&self, id: &str) {
+        let mut g = self.lock();
+        g.state.progress.remove(id);
         self.save(&g);
     }
 
@@ -529,7 +568,7 @@ fn import_legacy(bytes: &[u8], dir: &Path) -> State {
         .filter_map(|c| serde_json::from_value::<Channel>(c).ok())
         .take(RECENT_CAP)
         .collect();
-    State { sources, favorites, settings, recent, progress: HashMap::new() }
+    State { sources, favorites, favorite_items: HashMap::new(), settings, recent, progress: HashMap::new() }
 }
 
 #[cfg(test)]
@@ -610,6 +649,33 @@ mod tests {
         assert!(fourth.recent().is_empty());
         assert!(fourth.progress().is_empty());
         assert_eq!(fourth.favorites(), ["b"]);
+
+        let x_ch = Channel {
+            id: format!("{}:99", src.id),
+            source_id: src.id.clone(),
+            provider_id: "99".into(),
+            kind: StreamKind::Live,
+            name: "Secret Stream".into(),
+            logo: None,
+            group: None,
+            group_id: None,
+            url: "http://host/live/u/pw/99.m3u8".into(),
+            epg_channel_id: None,
+            number: None,
+            catchup_days: None,
+            rating: None,
+            release_date: None,
+            plot: None,
+            container_extension: None,
+        };
+        assert!(fourth.toggle_favorite_with(&x_ch.id, Some(x_ch.clone())));
+        assert_eq!(fourth.favorite_items()[&x_ch.id].url, "", "Xtream favorite metadata must never store URL/password");
+        fourth.push_recent(x_ch.clone());
+        fourth.remove_recent(&x_ch.id);
+        assert!(fourth.recent().is_empty());
+        fourth.set_progress("p1", p);
+        fourth.remove_progress("p1");
+        assert!(fourth.progress().is_empty());
 
         again.remove_source(&src.id);
         assert!(again.sources().is_empty());

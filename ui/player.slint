@@ -40,12 +40,13 @@ component TrackMenu inherits Rectangle {
     in property <[Track]> tracks;
     callback picked(string);
     width: 300px;
-    height: lay.preferred-height;
+    height: min(360px, 48px + max(1, root.tracks.length) * 36px);
     border-radius: 14px;
     background: #1c1c1ef2;
     drop-shadow-blur: 30px;
     drop-shadow-color: #00000099;
-    lay := VerticalLayout {
+    clip: true;
+    VerticalLayout {
         padding: 8px;
         HorizontalLayout {
             padding-left: 10px;
@@ -60,21 +61,166 @@ component TrackMenu inherits Rectangle {
             }
         }
 
-        for t in root.tracks: TrackRow {
-            text: t.label;
-            on: t.on;
-            clicked => {
-                root.picked(t.id);
+        Flickable {
+            vertical-stretch: 1;
+            content-height: rows.preferred-height;
+            rows := VerticalLayout {
+                for t in root.tracks: TrackRow {
+                    text: t.label;
+                    on: t.on;
+                    clicked => {
+                        root.picked(t.id);
+                    }
+                }
+                if root.tracks.length == 0: HorizontalLayout {
+                    padding-left: 10px;
+                    Text {
+                        text: "None available";
+                        color: Theme.ink3;
+                        font-size: 14px;
+                        height: 36px;
+                        vertical-alignment: center;
+                    }
+                }
             }
         }
-        if root.tracks.length == 0: HorizontalLayout {
-            padding-left: 10px;
+    }
+}
+
+component AdjustMenu inherits Rectangle {
+    width: 300px;
+    height: lay.preferred-height;
+    border-radius: 14px;
+    background: #1c1c1ef2;
+    drop-shadow-blur: 30px;
+    drop-shadow-color: #00000099;
+    lay := VerticalLayout {
+        padding: 14px;
+        spacing: 12px;
+        Text {
+            text: "ADJUSTMENTS";
+            color: Theme.ink4;
+            font-size: 12px;
+            font-weight: 600;
+            letter-spacing: 1.4px;
+        }
+
+        if !Player.live: VerticalLayout {
+            spacing: 6px;
             Text {
-                text: "None available";
-                color: Theme.ink3;
-                font-size: 14px;
-                height: 36px;
-                vertical-alignment: center;
+                text: "Speed · " + round(Player.speed * 100) / 100 + "×";
+                color: Theme.ink2;
+                font-size: 13px;
+                font-weight: 600;
+            }
+
+            HorizontalLayout {
+                spacing: 4px;
+                for sp in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]: Hit {
+                    height: 30px;
+                    horizontal-stretch: 1;
+                    radius: 8px;
+                    label: sp + "x";
+                    clicked => {
+                        Player.set-speed(sp);
+                    }
+                    Rectangle {
+                        border-radius: 8px;
+                        background: abs(Player.speed - sp) < 0.01 ? Theme.ink : parent.hover ? Theme.wash : Theme.line;
+                    }
+
+                    Text {
+                        text: sp == 1.0 ? "1×" : sp + "×";
+                        color: abs(Player.speed - sp) < 0.01 ? #000 : Theme.ink;
+                        font-size: 12px;
+                        font-weight: 600;
+                    }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            HorizontalLayout {
+                Text {
+                    text: "Audio delay · " + round(Player.audio-delay * 10) / 10 + "s";
+                    color: Theme.ink2;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    Btn {
+                        text: "−";
+                        primary: false;
+                        height: 28px;
+                        clicked => {
+                            Player.set-audio-delay(Player.audio-delay - 0.1);
+                        }
+                    }
+
+                    Btn {
+                        text: "0";
+                        primary: false;
+                        height: 28px;
+                        clicked => {
+                            Player.set-audio-delay(0);
+                        }
+                    }
+
+                    Btn {
+                        text: "+";
+                        primary: false;
+                        height: 28px;
+                        clicked => {
+                            Player.set-audio-delay(Player.audio-delay + 0.1);
+                        }
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                Text {
+                    text: "Subtitle delay · " + round(Player.sub-delay * 10) / 10 + "s";
+                    color: Theme.ink2;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+
+                HorizontalLayout {
+                    spacing: 4px;
+                    alignment: end;
+                    Btn {
+                        text: "−";
+                        primary: false;
+                        height: 28px;
+                        clicked => {
+                            Player.set-sub-delay(Player.sub-delay - 0.1);
+                        }
+                    }
+
+                    Btn {
+                        text: "0";
+                        primary: false;
+                        height: 28px;
+                        clicked => {
+                            Player.set-sub-delay(0);
+                        }
+                    }
+
+                    Btn {
+                        text: "+";
+                        primary: false;
+                        height: 28px;
+                        clicked => {
+                            Player.set-sub-delay(Player.sub-delay + 0.1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -272,7 +418,7 @@ export component PlayerPage inherits Rectangle {
 
             RoundBtn {
                 icon: Icons.cc;
-                label: "Subtitles";
+                label: "Subtitles (C)";
                 clicked => {
                     root.poke();
                     root.menu = root.menu == 2 ? 0 : 2;
@@ -285,6 +431,15 @@ export component PlayerPage inherits Rectangle {
                 clicked => {
                     root.poke();
                     root.menu = root.menu == 1 ? 0 : 1;
+                }
+            }
+
+            RoundBtn {
+                icon: Icons.sliders;
+                label: "Speed & sync";
+                clicked => {
+                    root.poke();
+                    root.menu = root.menu == 3 ? 0 : 3;
                 }
             }
         }
@@ -308,6 +463,10 @@ export component PlayerPage inherits Rectangle {
                 Player.pick-sub(id);
                 root.menu = 0;
             }
+        }
+        if root.menu == 3: AdjustMenu {
+            x: root.width - 32px - self.width;
+            y: root.top + 56px;
         }
 
         // Bottom: channel strip, progress, transport.
@@ -520,6 +679,15 @@ export component PlayerPage inherits Rectangle {
                     width: (bottom.width - root.center-w) / 2;
                     spacing: 6px;
                     alignment: end;
+                    if Player.live && Player.has-last: RoundBtn {
+                        glass: false;
+                        tip-above: true;
+                        icon: Icons.refresh;
+                        label: "Last channel (L)";
+                        clicked => {
+                            Player.swap-last-channel();
+                        }
+                    }
                     RoundBtn {
                         glass: false;
                         tip-above: true;

@@ -15,6 +15,14 @@ export struct Item {
     num: string,
     // Watched fraction of a movie or episode; 0 when not started.
     progress: float,
+    // Non-empty when a favorite belongs to a different source than the active one.
+    source-tag: string,
+    // Shown in Continue Watching (enables the hover remove button).
+    continuing: bool,
+    // Marked as watched (movies/episodes).
+    watched: bool,
+    // Channel supports Xtream catch-up / timeshift.
+    catchup: bool,
 }
 
 export struct Cat {
@@ -30,6 +38,9 @@ export struct Program {
     x: float,
     w: float,
     now: bool,
+    past: bool,
+    catchup: bool,
+    slot: string,
     done: float,
 }
 
@@ -81,6 +92,7 @@ export struct Episode {
     plot: string,
     art: string,
     progress: float,
+    watched: bool,
 }
 
 export struct Series {
@@ -110,6 +122,7 @@ export struct Movie {
     cta: string,
     // There is a saved position: the main button resumes and "Start over" shows.
     resume: bool,
+    watched: bool,
     progress: float,
     loading: bool,
 }
@@ -124,8 +137,10 @@ export global Win {
 
 export global App {
     in-out property <Page> page: Page.home;
-    // 0 off, 1 A–Z, 2 Z–A
+    // 0 Provider, 1 A–Z, 2 Z–A, 3 Year, 4 Rating
     in property <int> sort;
+    in property <string> active-source-name;
+    in property <int> source-count;
     in property <string> update-nudge;
     in property <bool> ready;
     in property <bool> has-sources;
@@ -150,6 +165,8 @@ export global App {
     in property <[string]> guide-times;
     in property <float> guide-now;
     in property <string> guide-now-text;
+    in property <int> guide-offset-hours;
+    in property <int> guide-epoch;
 
     in property <Hero> home-hero;
     // Loading or error text for Home while it has no rails.
@@ -184,6 +201,12 @@ export global App {
     callback close-movie();
     // true: from the beginning.
     callback play-movie(bool);
+    callback mark-watched(string, bool);
+    callback remove-continue(string);
+    callback shift-guide(int);
+    callback play-catchup(string, string);
+    callback hide-category(string);
+    callback cycle-source();
     callback filter-cats(Page, string);
     callback toggle-fav(string);
     callback cycle-sort();
@@ -227,7 +250,11 @@ export global Player {
     in property <bool> episodes;
     in property <bool> has-prev;
     in property <bool> has-next;
+    in property <bool> has-last;
     in property <int> seek-step: 10;
+    in property <float> speed: 1.0;
+    in property <float> audio-delay: 0.0;
+    in property <float> sub-delay: 0.0;
 
     callback toggle();
     callback stop();
@@ -235,8 +262,12 @@ export global Player {
     callback seek(float);
     callback seek-by(float);
     callback set-volume(float);
+    callback set-speed(float);
+    callback set-audio-delay(float);
+    callback set-sub-delay(float);
     callback toggle-mute();
     callback toggle-subs();
+    callback swap-last-channel();
     callback set-fullscreen(bool);
     callback minimize();
     callback expand();
@@ -253,6 +284,7 @@ export struct SourceRow {
     status: string,
     ok: bool,
     busy: bool,
+    active: bool,
     needs-password: bool,
     // Shown in amber, e.g. the password is in the settings file (no OS keyring).
     warn: string,
@@ -295,14 +327,19 @@ export global Prefs {
     in property <int> seek-step: 1;
     in property <bool> resume-playback: true;
     in property <bool> autoplay-next: true;
+    // 0 HLS (.m3u8), 1 MPEG-TS (.ts)
+    in property <int> live-format;
+    in property <bool> live-auto-reconnect: true;
     // Interface
     // 0 Home, 1 Live TV, 2 Movies, 3 TV Shows, 4 Favorites
     in property <int> start-page;
     in property <bool> default-live-grid;
-    // 0 Provider, 1 A–Z, 2 Z–A
+    // 0 Provider, 1 A–Z, 2 Z–A, 3 Year, 4 Rating
     in property <int> default-sort;
     in property <bool> clock-24h: true;
     in property <bool> clean-titles: true;
+    in property <bool> hide-adult;
+    in property <[Opt]> hidden-categories;
     // Player engine
     in property <int> hwdec;
     // 0 Auto, 1 On, 2 Off
@@ -325,7 +362,7 @@ export global Prefs {
     // The source form is open (to add, or to edit `editing`); the top bar's + button opens it too.
     in-out property <bool> adding;
     in-out property <string> editing;
-    // 0 Xtream Codes, 1 M3U URL.
+    // 0 Xtream Codes, 1 M3U URL, 2 M3U File.
     in-out property <int> form-kind;
     in-out property <string> form-name;
     in-out property <string> form-server;
@@ -333,12 +370,15 @@ export global Prefs {
     in-out property <string> form-pass;
     in-out property <string> form-url;
     in-out property <string> form-epg;
+    in-out property <string> form-ua;
 
     callback save-source();
     callback edit-source(string);
+    callback use-source(string);
     callback test-source(string);
     callback refresh-source(string);
     callback remove-source(string);
+    callback browse-m3u();
     callback set-password(string, string);
     callback set-subtitles(int);
     callback set-subtitle-size(int);
@@ -350,11 +390,16 @@ export global Prefs {
     callback set-seek-step(int);
     callback set-resume-playback(bool);
     callback set-autoplay-next(bool);
+    callback set-live-format(int);
+    callback set-live-auto-reconnect(bool);
     callback set-start-page(int);
     callback set-default-live-grid(bool);
     callback set-default-sort(int);
     callback set-clock-24h(bool);
     callback set-clean-titles(bool);
+    callback set-hide-adult(bool);
+    callback unhide-category(string);
+    callback clear-hidden-categories();
     callback set-hwdec(int);
     callback set-deinterlace(int);
     callback set-video-fit(int);

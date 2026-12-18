@@ -461,6 +461,33 @@ export component WideCard inherits Hit {
                 x: parent.width - self.width - 10px;
                 y: 10px;
             }
+            if root.item.source-tag != "": Rectangle {
+                x: 10px;
+                y: 10px;
+                height: 20px;
+                width: min(parent.width - 20px, st-txt.preferred-width + 14px);
+                border-radius: 5px;
+                background: #000000a6;
+                st-txt := Text {
+                    text: root.item.source-tag;
+                    color: #fff;
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
+                }
+            }
+            if root.item.continuing && (root.hover || root.has-focus): RoundBtn {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                size: 26px;
+                icon-size: 12px;
+                fill: #000000b3;
+                icon: Icons.close;
+                label: "Remove from Continue Watching";
+                clicked => {
+                    App.remove-continue(root.item.id);
+                }
+            }
             if root.item.progress > 0: Bar {
                 x: 10px;
                 y: parent.height - 14px;
@@ -552,6 +579,21 @@ export component PosterCard inherits Hit {
                     color: #fff;
                     font-size: 11px;
                     font-weight: 700;
+                }
+            }
+            if root.item.source-tag != "": Rectangle {
+                x: 8px;
+                y: root.item.rating != "" ? 36px : 8px;
+                height: 20px;
+                width: min(parent.width - 16px, pst-txt.preferred-width + 12px);
+                border-radius: 5px;
+                background: #000000a6;
+                pst-txt := Text {
+                    text: root.item.source-tag;
+                    color: #fff;
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
                 }
             }
         }

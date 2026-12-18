@@ -98,7 +98,7 @@ component SourceCard inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 Text {
-                    text: root.src.name;
+                    text: root.src.name + (root.src.active ? " · Active" : "");
                     color: Theme.ink;
                     font-size: 15px;
                     font-weight: 600;
@@ -116,6 +116,16 @@ component SourceCard inherits Rectangle {
             HorizontalLayout {
                 spacing: 8px;
                 alignment: end;
+                if !root.src.active: VerticalLayout {
+                    alignment: center;
+                    SmallBtn {
+                        text: "Use";
+                        primary: true;
+                        clicked => {
+                            Prefs.use-source(root.src.id);
+                        }
+                    }
+                }
                 VerticalLayout {
                     alignment: center;
                     SmallBtn {
@@ -290,8 +300,21 @@ export component SettingsPage inherits Rectangle {
             Prefs.form-pass = "";
             Prefs.form-url = "";
             Prefs.form-epg = "";
+            Prefs.form-ua = "";
             Prefs.form-error = "";
         }
+    }
+    function jump-to(y: length) {
+        flick.content-y = max(min(0px, flick.height - col.preferred-height), -(y - 84px));
+    }
+    function jump-section(idx: int) {
+        if (idx == 0) { root.jump-to(sec-sources.y); }
+        else if (idx == 1) { root.jump-to(sec-playback.y); }
+        else if (idx == 2) { root.jump-to(sec-interface.y); }
+        else if (idx == 3) { root.jump-to(sec-player.y); }
+        else if (idx == 4) { root.jump-to(sec-filters.y); }
+        else if (idx == 5) { root.jump-to(sec-updates.y); }
+        else if (idx == 6) { root.jump-to(sec-data.y); }
     }
     flick := Flickable {
         x: 0;
@@ -322,11 +345,24 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.ink3;
                     font-size: 15px;
                 }
+
+                HorizontalLayout {
+                    spacing: 6px;
+                    padding-top: 10px;
+                    alignment: start;
+                    for sec[i] in ["Sources", "Playback", "Interface", "Player", "Filters", "Updates", "Data"]: SmallBtn {
+                        text: sec;
+                        height: 32px;
+                        clicked => {
+                            root.jump-section(i);
+                        }
+                    }
+                }
             }
 
-            Card {
+            sec-sources := Card {
                 title: "Sources";
-                text: "Add an Xtream Codes account or an M3U playlist. Xtream passwords are kept in your system's keyring when one is available.";
+                text: "Add an Xtream Codes account, an M3U playlist URL, or a local M3U file. Xtream passwords are kept in your system's keyring when one is available.";
                 if Prefs.sources.length == 0 && !root.adding: Text {
                     text: "No sources yet.";
                     color: Theme.ink3;
@@ -356,7 +392,7 @@ export component SettingsPage inherits Rectangle {
                     }
 
                     Segmented {
-                        options: ["Xtream Codes", "M3U URL"];
+                        options: ["Xtream Codes", "M3U URL", "M3U File"];
                         selected: Prefs.form-kind;
                         picked(i) => {
                             Prefs.form-kind = i;
@@ -410,8 +446,40 @@ export component SettingsPage inherits Rectangle {
                             Prefs.form-error = "";
                         }
                     }
+                    if Prefs.form-kind == 1: Field {
+                        label: "Custom User-Agent (optional)";
+                        placeholder: "Leave empty for default (VLC)";
+                        text <=> Prefs.form-ua;
+                        edited => {
+                            Prefs.form-error = "";
+                        }
+                    }
+                    if Prefs.form-kind == 2: HorizontalLayout {
+                        spacing: 10px;
+                        Field {
+                            horizontal-stretch: 1;
+                            label: "Playlist file";
+                            placeholder: "/path/to/playlist.m3u";
+                            text <=> Prefs.form-url;
+                            edited => {
+                                Prefs.form-error = "";
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: end;
+                            horizontal-stretch: 0;
+                            SmallBtn {
+                                text: "Browse…";
+                                height: 40px;
+                                clicked => {
+                                    Prefs.browse-m3u();
+                                }
+                            }
+                        }
+                    }
                     Field {
-                        label: "EPG XMLTV URL (optional)";
+                        label: "EPG XMLTV URL (optional, .xml or .xml.gz)";
                         text <=> Prefs.form-epg;
                         edited => {
                             Prefs.form-error = "";
@@ -449,7 +517,7 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            Card {
+            sec-playback := Card {
                 title: "Playback";
                 text: "Subtitles, preferred languages, volume and how movies and shows play.";
 
@@ -606,9 +674,38 @@ export component SettingsPage inherits Rectangle {
                         }
                     }
                 }
+
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Live stream format";
+                        hint: "Try MPEG-TS if HLS live channels stall or disconnect.";
+                        Segmented {
+                            options: ["HLS (.m3u8)", "MPEG-TS (.ts)"];
+                            selected: Prefs.live-format;
+                            picked(i) => {
+                                Prefs.set-live-format(i);
+                            }
+                        }
+                    }
+
+                    Setting {
+                        width: root.half-w;
+                        label: "Auto-reconnect live streams";
+                        hint: "Retry up to 3 times automatically when a live channel drops.";
+                        Segmented {
+                            options: ["On", "Off"];
+                            selected: Prefs.live-auto-reconnect ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-live-auto-reconnect(i == 0);
+                            }
+                        }
+                    }
+                }
             }
 
-            Card {
+            sec-interface := Card {
                 title: "Interface";
                 text: "Startup page, Live TV layout, clock and how titles appear.";
 
@@ -642,7 +739,7 @@ export component SettingsPage inherits Rectangle {
                         width: root.half-w;
                         label: "Default sort order";
                         Segmented {
-                            options: ["Provider", "A–Z", "Z–A"];
+                            options: ["Provider", "A–Z", "Z–A", "Year", "Rating"];
                             selected: Prefs.default-sort;
                             picked(i) => {
                                 Prefs.set-default-sort(i);
@@ -681,7 +778,7 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            Card {
+            sec-player := Card {
                 title: "Player";
                 VerticalLayout {
                     spacing: 8px;
@@ -836,9 +933,60 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            Card {
-                title: "Country & language filter";
+            sec-filters := Card {
+                title: "Country, language & category filter";
                 text: "Limit Live TV, Movies and TV Shows to matching categories, such as \"US | Sports\" or \"EN ◉ Anime\". Countries and languages combine with OR. Leave everything unselected to show all.";
+                HorizontalLayout {
+                    spacing: 24px;
+                    Setting {
+                        width: root.half-w;
+                        label: "Hide adult categories";
+                        hint: "Filter out XXX, 18+, and adult categories across all pages.";
+                        Segmented {
+                            options: ["On", "Off"];
+                            selected: Prefs.hide-adult ? 0 : 1;
+                            picked(i) => {
+                                Prefs.set-hide-adult(i == 0);
+                            }
+                        }
+                    }
+
+                    if Prefs.hidden-categories.length > 0: Setting {
+                        width: root.half-w;
+                        label: "Hidden categories · " + Prefs.hidden-categories.length;
+                        SmallBtn {
+                            text: "Restore hidden categories";
+                            height: 36px;
+                            clicked => {
+                                Prefs.clear-hidden-categories();
+                            }
+                        }
+                    }
+                }
+                if Prefs.hidden-categories.length > 0: VerticalLayout {
+                    spacing: 6px;
+                    for h in Prefs.hidden-categories: HorizontalLayout {
+                        spacing: 10px;
+                        Text {
+                            text: h.label;
+                            color: Theme.ink2;
+                            font-size: 13px;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+
+                        HorizontalLayout {
+                            alignment: end;
+                            SmallBtn {
+                                text: "Show";
+                                height: 28px;
+                                clicked => {
+                                    Prefs.unhide-category(h.code);
+                                }
+                            }
+                        }
+                    }
+                }
                 if Prefs.filter-summary != "": HorizontalLayout {
                     spacing: 12px;
                     Text {
@@ -882,7 +1030,7 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            Card {
+            sec-updates := Card {
                 title: "Updates";
                 text: "This is Play It Up " + Prefs.version + ". New releases are published on GitHub.";
                 if Prefs.update.message != "": Text {
@@ -944,9 +1092,9 @@ export component SettingsPage inherits Rectangle {
                 }
             }
 
-            Card {
+            sec-data := Card {
                 title: "Privacy & data";
-                text: "Play It Up has no accounts, analytics or telemetry. Your sources, favorites and history stay on this computer; it only talks to your providers, the image hosts they point to, and GitHub when you check for updates.";
+                text: "Play It Up has no accounts, analytics or telemetry. Your sources, favorites and history stay on this computer; it only talks to your providers, the image hosts they point to, and GitHub when you check for updates. Clear cached data removes cached catalogs, guide data and artwork.";
                 HorizontalLayout {
                     spacing: 10px;
                     alignment: start;

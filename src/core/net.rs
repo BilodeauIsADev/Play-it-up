@@ -86,6 +86,17 @@ pub fn get_text(url: &str, user_agent: Option<&str>) -> Result<String, String> {
     Ok(String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
+/// Stream a GET response (bounded by `max_bytes`) without buffering the whole body in memory.
+pub fn get_reader(url: &str, user_agent: Option<&str>, max_bytes: u64) -> Result<impl Read + Send + 'static, String> {
+    let mut req = AGENT.get(url);
+    if let Some(ua) = user_agent {
+        req = req.header("User-Agent", ua);
+    }
+    let res = req.call().map_err(describe)?;
+    let body = res.into_body();
+    Ok(BufReader::with_capacity(64 * 1024, body.into_reader().take(max_bytes)))
+}
+
 pub fn head_status(url: &str) -> Result<u16, String> {
     let res = AGENT
         .head(url)

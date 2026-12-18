@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use mpv::Event;
 
@@ -74,6 +74,8 @@ struct Inner {
     redraw_pending: Arc<AtomicBool>,
     /// True when `mpv_render_context_render` drew a frame in `BeforeRendering`, so `AfterRendering` reports swap.
     frame_rendered: bool,
+    /// Monotonic generation so slow track reads from an earlier stream never overwrite newer ones.
+    track_gen: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -202,7 +204,15 @@ impl Player {
     }
 
     /// Play `url`, from `start` seconds if given.
-    pub fn play(&self, item: Item, url: &str, live: bool, start: Option<f64>, default_subs: SubtitleMode) {
+    pub fn play(
+        &self,
+        item: Item,
+        url: &str,
+        live: bool,
+        start: Option<f64>,
+        default_subs: SubtitleMode,
+        user_agent: Option<&str>,
+    ) {
         let Some(w) = self.ui() else { return };
         let p = w.global::<PlayerUi>();
         // No last frame of the previous stream while this one loads.
@@ -218,7 +228,13 @@ impl Player {
         p.set_dur_text("".into());
         p.set_audio(Default::default());
         p.set_subs(Default::default());
+        p.set_audio_delay(0.0);
+        p.set_sub_delay(0.0);
+        if live {
+            p.set_speed(1.0);
+        }
         let mut i = self.inner.borrow_mut();
+        i.track_gen.fetch_add(1, Ordering::AcqRel);
         let Some(mpv) = i.mpv.clone() else {
             let why = i.error.clone().unwrap_or_else(|| "The player is still starting.".into());
             p.set_error(why.into());
@@ -233,10 +249,16 @@ impl Player {
         i.second = -1;
         // Names mpv's window and on-screen title; IPTV URLs end in bare stream ids.
         mpv.set("force-media-title", &p.get_item().title);
-        // `start`, `aid` and `sid` carry over across loads, so reset them to the user's defaults each time.
+        // `start`, `aid`, `sid`, `user-agent`, and delays carry over across loads, so reset them each time.
         mpv.set("start", &start.map_or("none".to_string(), |t| format!("{t:.0}")));
         mpv.set("aid", "auto");
         mpv.set("sid", sid(default_subs));
+        mpv.set("user-agent", user_agent.filter(|u| !u.trim().is_empty()).unwrap_or(mpv::DEFAULT_UA));
+        mpv.set("audio-delay", "0");
+        mpv.set("sub-delay", "0");
+        if live {
+            mpv.set("speed", "1.0");
+        }
         if i.renderer.is_some() || i.own_window {
             mpv.load(url);
         } else if let Some(e) = i.error.clone() {
@@ -255,6 +277,7 @@ impl Player {
         }
         {
             let mut i = self.inner.borrow_mut();
+            i.track_gen.fetch_add(1, Ordering::AcqRel);
             i.pending = None;
             i.loaded = false;
             i.started = false;
@@ -303,6 +326,38 @@ impl Player {
         }
     }
 
+    pub fn set_speed(&self, speed: f32) {
+        let s = speed.clamp(0.5, 2.0);
+        if let Some(m) = self.mpv() {
+            m.set("speed", &format!("{s:.2}"));
+        }
+        if let Some(w) = self.ui() {
+            w.global::<PlayerUi>().set_speed(s);
+        }
+    }
+
+    pub fn set_audio_delay(&self, secs: f32) {
+        let d = (secs * 10.0).round() / 10.0;
+        let d = d.clamp(-5.0, 5.0);
+        if let Some(m) = self.mpv() {
+            m.set("audio-delay", &format!("{d:.1}"));
+        }
+        if let Some(w) = self.ui() {
+            w.global::<PlayerUi>().set_audio_delay(d);
+        }
+    }
+
+    pub fn set_sub_delay(&self, secs: f32) {
+        let d = (secs * 10.0).round() / 10.0;
+        let d = d.clamp(-5.0, 5.0);
+        if let Some(m) = self.mpv() {
+            m.set("sub-delay", &format!("{d:.1}"));
+        }
+        if let Some(w) = self.ui() {
+            w.global::<PlayerUi>().set_sub_delay(d);
+        }
+    }
+
     pub fn toggle_mute(&self) {
         if let Some(m) = self.mpv() {
             m.command(&["cycle", "mute"]);
@@ -319,6 +374,8 @@ impl Player {
     /// Toggle closed captions / subtitles on or off for the current stream.
     pub fn toggle_subs(&self) {
         let (Some(m), Some(w)) = (self.mpv(), self.ui()) else { return };
+        let gen_ref = self.inner.borrow().track_gen.clone();
+        let epoch = gen_ref.fetch_add(1, Ordering::AcqRel) + 1;
         let weak = w.as_weak();
         std::thread::spawn(move || {
             let cur = m.get("sid").unwrap_or_else(|| "no".into());
@@ -332,7 +389,7 @@ impl Player {
             } else {
                 m.set("sid", "no");
             }
-            refresh_tracks_on(m, weak);
+            refresh_tracks_on(m, weak, gen_ref, epoch);
         });
     }
 
@@ -346,8 +403,10 @@ impl Player {
     /// Track lists come from many property reads, so build them off the UI thread.
     fn refresh_tracks(&self) {
         let (Some(m), Some(w)) = (self.mpv(), self.ui()) else { return };
+        let gen_ref = self.inner.borrow().track_gen.clone();
+        let epoch = gen_ref.fetch_add(1, Ordering::AcqRel) + 1;
         let weak = w.as_weak();
-        std::thread::spawn(move || refresh_tracks_on(m, weak));
+        std::thread::spawn(move || refresh_tracks_on(m, weak, gen_ref, epoch));
     }
 
     /// Apply an mpv event to the UI. Returns true when playback ended on its own.
@@ -412,9 +471,15 @@ impl Player {
     }
 }
 
-fn refresh_tracks_on(m: mpv::Mpv, weak: slint::Weak<AppWindow>) {
+fn refresh_tracks_on(m: mpv::Mpv, weak: slint::Weak<AppWindow>, gen_ref: Arc<AtomicU64>, epoch: u64) {
     let tracks = m.tracks();
+    if gen_ref.load(Ordering::Acquire) != epoch {
+        return;
+    }
     let _ = weak.upgrade_in_event_loop(move |w| {
+        if gen_ref.load(Ordering::Acquire) != epoch {
+            return;
+        }
         let pick = |kind: &str| -> Vec<Track> {
             tracks
                 .iter()

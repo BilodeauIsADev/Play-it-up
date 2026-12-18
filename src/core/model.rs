@@ -135,7 +135,7 @@ pub struct Category {
 
 const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
-const BIN_MAGIC: &[u8; 8] = b"PIUCAT03";
+const BIN_MAGIC: &[u8; 8] = b"PIUCAT04";
 const MAX_BIN_ENTRIES: usize = 5_000_000;
 const MAX_BIN_STRINGS: usize = 512 << 20;
 
@@ -215,22 +215,31 @@ fn push_span(arena: &mut String, s: &str) -> Span {
     Span { off, len: len as u16 }
 }
 
-/// Compact fixed-size record (52 bytes) pointing into `Catalog`'s single string arena.
+/// Compact fixed-size record (60 bytes) pointing into `Catalog`'s single string arena.
+/// Offset and length fields are stored flat so 2-byte padding never inflates `Entry` past 64 bytes.
 #[derive(Clone, Copy, Debug)]
 struct Entry {
-    name: Span,
-    logo: Span,
-    provider_id: Span,
+    name_off: u32,
+    logo_off: u32,
+    provider_id_off: u32,
     /// Non-empty only when the channel's id isn't `{source_id}:{provider_id}` (M3U).
-    id: Span,
+    id_off: u32,
     /// Non-empty only for M3U; Xtream stream URLs are built at play time.
-    url: Span,
-    plot: Span,
+    url_off: u32,
+    plot_off: u32,
+    epg_channel_id_off: u32,
     /// `i32::MIN` = None.
     number: i32,
     /// `< categories.len()` indexes `categories`; `>= categories.len()` (and `!= u32::MAX`)
     /// indexes `extra_group_ids[idx - categories.len()]`.
     cat_idx: u32,
+    name_len: u16,
+    logo_len: u16,
+    provider_id_len: u16,
+    id_len: u16,
+    url_len: u16,
+    plot_len: u16,
+    epg_channel_id_len: u16,
     /// 4-digit year; 0 = None.
     year: u16,
     /// Rating × 10 rounded; 0 = None.
@@ -240,6 +249,16 @@ struct Entry {
     /// `0` = None; `1..` indexes `exts[ext_idx - 1]`.
     ext_idx: u8,
     kind: StreamKind,
+}
+
+impl Entry {
+    #[inline] fn name(self) -> Span { Span { off: self.name_off, len: self.name_len } }
+    #[inline] fn logo(self) -> Span { Span { off: self.logo_off, len: self.logo_len } }
+    #[inline] fn provider_id(self) -> Span { Span { off: self.provider_id_off, len: self.provider_id_len } }
+    #[inline] fn id(self) -> Span { Span { off: self.id_off, len: self.id_len } }
+    #[inline] fn url(self) -> Span { Span { off: self.url_off, len: self.url_len } }
+    #[inline] fn plot(self) -> Span { Span { off: self.plot_off, len: self.plot_len } }
+    #[inline] fn epg_channel_id(self) -> Span { Span { off: self.epg_channel_id_off, len: self.epg_channel_id_len } }
 }
 
 /// Arena-packed catalog: 250k items live in ~35 MB across a few contiguous allocations
@@ -275,7 +294,7 @@ impl<'a> EntryRef<'a> {
 
     #[inline]
     pub fn provider_id(self) -> &'a str {
-        self.e().provider_id.get(&self.cat.strings)
+        self.e().provider_id().get(&self.cat.strings)
     }
 
     #[inline]
@@ -286,7 +305,7 @@ impl<'a> EntryRef<'a> {
     #[inline]
     pub fn is_episode(self) -> bool {
         let e = self.e();
-        e.kind == StreamKind::Series && e.id.len > 0 && e.id.get(&self.cat.strings).contains(":ep:")
+        e.kind == StreamKind::Series && e.id_len > 0 && e.id().get(&self.cat.strings).contains(":ep:")
     }
 
     #[inline]
@@ -296,12 +315,12 @@ impl<'a> EntryRef<'a> {
 
     #[inline]
     pub fn name(self) -> &'a str {
-        self.e().name.get(&self.cat.strings)
+        self.e().name().get(&self.cat.strings)
     }
 
     #[inline]
     pub fn logo(self) -> Option<&'a str> {
-        let s = self.e().logo.get(&self.cat.strings);
+        let s = self.e().logo().get(&self.cat.strings);
         (!s.is_empty()).then_some(s)
     }
 
@@ -332,12 +351,18 @@ impl<'a> EntryRef<'a> {
 
     #[inline]
     pub fn url(self) -> &'a str {
-        self.e().url.get(&self.cat.strings)
+        self.e().url().get(&self.cat.strings)
     }
 
     #[inline]
     pub fn plot(self) -> Option<&'a str> {
-        let s = self.e().plot.get(&self.cat.strings);
+        let s = self.e().plot().get(&self.cat.strings);
+        (!s.is_empty()).then_some(s)
+    }
+
+    #[inline]
+    pub fn epg_channel_id(self) -> Option<&'a str> {
+        let s = self.e().epg_channel_id().get(&self.cat.strings);
         (!s.is_empty()).then_some(s)
     }
 
@@ -374,22 +399,22 @@ impl<'a> EntryRef<'a> {
     #[inline]
     pub fn id_eq(self, other: &str) -> bool {
         let e = self.e();
-        if e.id.len > 0 {
-            e.id.get(&self.cat.strings) == other
+        if e.id_len > 0 {
+            e.id().get(&self.cat.strings) == other
         } else {
             other
                 .strip_prefix(self.cat.source_id.as_str())
                 .and_then(|r| r.strip_prefix(':'))
-                .is_some_and(|pid| pid == e.provider_id.get(&self.cat.strings))
+                .is_some_and(|pid| pid == e.provider_id().get(&self.cat.strings))
         }
     }
 
     pub fn id_string(self) -> String {
         let e = self.e();
-        if e.id.len > 0 {
-            e.id.get(&self.cat.strings).to_string()
+        if e.id_len > 0 {
+            e.id().get(&self.cat.strings).to_string()
         } else {
-            let pid = e.provider_id.get(&self.cat.strings);
+            let pid = e.provider_id().get(&self.cat.strings);
             let mut s = String::with_capacity(self.cat.source_id.len() + 1 + pid.len());
             s.push_str(&self.cat.source_id);
             s.push(':');
@@ -410,7 +435,7 @@ impl<'a> EntryRef<'a> {
             group: self.group().map(str::to_string),
             group_id: self.group_id().map(str::to_string),
             url: self.url().to_string(),
-            epg_channel_id: None,
+            epg_channel_id: self.epg_channel_id().map(str::to_string),
             number: self.number(),
             catchup_days: self.catchup_days(),
             rating: self.rating_x10().map(format_rating_x10),
@@ -475,6 +500,7 @@ impl Catalog {
                 group_id: ch.group_id.as_deref().or(ch.group.as_deref()),
                 url: &ch.url,
                 plot: ch.plot.as_deref(),
+                epg_channel_id: ch.epg_channel_id.as_deref(),
                 number: ch.number,
                 catchup_days: ch.catchup_days,
                 year,
@@ -513,32 +539,32 @@ impl Catalog {
         }
         w_str(&mut w, &self.strings)?;
         w_u32(&mut w, self.entries.len() as u32)?;
-        let mut rec = [0u8; 48];
+        let mut rec = [0u8; 58];
         for e in &self.entries {
-            rec[0..4].copy_from_slice(&e.name.off.to_le_bytes());
-            rec[4..6].copy_from_slice(&e.name.len.to_le_bytes());
-            rec[6..10].copy_from_slice(&e.logo.off.to_le_bytes());
-            rec[10..12].copy_from_slice(&e.logo.len.to_le_bytes());
-            rec[12..16].copy_from_slice(&e.provider_id.off.to_le_bytes());
-            rec[16..18].copy_from_slice(&e.provider_id.len.to_le_bytes());
-            rec[18..22].copy_from_slice(&e.id.off.to_le_bytes());
-            rec[22..24].copy_from_slice(&e.id.len.to_le_bytes());
-            rec[24..28].copy_from_slice(&e.url.off.to_le_bytes());
-            rec[28..30].copy_from_slice(&e.url.len.to_le_bytes());
-            rec[30..34].copy_from_slice(&e.plot.off.to_le_bytes());
-            rec[34..36].copy_from_slice(&e.plot.len.to_le_bytes());
-            rec[36..40].copy_from_slice(&e.number.to_le_bytes());
-            rec[40..44].copy_from_slice(&e.cat_idx.to_le_bytes());
-            rec[44..46].copy_from_slice(&e.year.to_le_bytes());
-            rec[46..48].copy_from_slice(&e.rating_x10.to_le_bytes());
+            rec[0..4].copy_from_slice(&e.name_off.to_le_bytes());
+            rec[4..6].copy_from_slice(&e.name_len.to_le_bytes());
+            rec[6..10].copy_from_slice(&e.logo_off.to_le_bytes());
+            rec[10..12].copy_from_slice(&e.logo_len.to_le_bytes());
+            rec[12..16].copy_from_slice(&e.provider_id_off.to_le_bytes());
+            rec[16..18].copy_from_slice(&e.provider_id_len.to_le_bytes());
+            rec[18..22].copy_from_slice(&e.id_off.to_le_bytes());
+            rec[22..24].copy_from_slice(&e.id_len.to_le_bytes());
+            rec[24..28].copy_from_slice(&e.url_off.to_le_bytes());
+            rec[28..30].copy_from_slice(&e.url_len.to_le_bytes());
+            rec[30..34].copy_from_slice(&e.plot_off.to_le_bytes());
+            rec[34..36].copy_from_slice(&e.plot_len.to_le_bytes());
+            rec[36..40].copy_from_slice(&e.epg_channel_id_off.to_le_bytes());
+            rec[40..42].copy_from_slice(&e.epg_channel_id_len.to_le_bytes());
+            rec[42..46].copy_from_slice(&e.number.to_le_bytes());
+            rec[46..50].copy_from_slice(&e.cat_idx.to_le_bytes());
+            rec[50..52].copy_from_slice(&e.year.to_le_bytes());
+            rec[52..54].copy_from_slice(&e.rating_x10.to_le_bytes());
+            let cd = (e.catchup_days as u16).to_le_bytes();
+            rec[54] = cd[0];
+            rec[55] = cd[1];
+            rec[56] = e.ext_idx;
+            rec[57] = e.kind as u8;
             w.write_all(&rec)?;
-            let tail = [
-                (e.catchup_days as u16).to_le_bytes()[0],
-                (e.catchup_days as u16).to_le_bytes()[1],
-                e.ext_idx,
-                e.kind as u8,
-            ];
-            w.write_all(&tail)?;
         }
         Ok(())
     }
@@ -603,7 +629,7 @@ impl Catalog {
         let max_cat = categories.len().checked_add(extra_group_ids.len())?;
         let mut entries = Vec::with_capacity(n_entries);
         let mut index = HashMap::with_capacity(n_entries);
-        let mut buf = [0u8; 52];
+        let mut buf = [0u8; 58];
         for i in 0..n_entries {
             r.read_exact(&mut buf).ok()?;
             let span = |at: usize| Span {
@@ -616,31 +642,55 @@ impl Catalog {
             let id = span(18);
             let url = span(24);
             let plot = span(30);
+            let epg_channel_id = span(36);
             if !(name.valid(&strings)
                 && logo.valid(&strings)
                 && provider_id.valid(&strings)
                 && id.valid(&strings)
                 && url.valid(&strings)
-                && plot.valid(&strings))
+                && plot.valid(&strings)
+                && epg_channel_id.valid(&strings))
             {
                 return None;
             }
-            let number = i32::from_le_bytes(buf[36..40].try_into().unwrap());
-            let cat_idx = u32::from_le_bytes(buf[40..44].try_into().unwrap());
+            let number = i32::from_le_bytes(buf[42..46].try_into().unwrap());
+            let cat_idx = u32::from_le_bytes(buf[46..50].try_into().unwrap());
             if cat_idx != u32::MAX && (cat_idx as usize) >= max_cat {
                 return None;
             }
-            let year = u16::from_le_bytes(buf[44..46].try_into().unwrap());
-            let rating_x10 = u16::from_le_bytes(buf[46..48].try_into().unwrap());
-            let catchup_days = i16::from_le_bytes(buf[48..50].try_into().unwrap());
-            let ext_idx = buf[50];
+            let year = u16::from_le_bytes(buf[50..52].try_into().unwrap());
+            let rating_x10 = u16::from_le_bytes(buf[52..54].try_into().unwrap());
+            let catchup_days = i16::from_le_bytes(buf[54..56].try_into().unwrap());
+            let ext_idx = buf[56];
             if ext_idx as usize > exts.len() {
                 return None;
             }
-            let kind = StreamKind::from_u8(buf[51])?;
+            let kind = StreamKind::from_u8(buf[57])?;
             let hash = if id.len > 0 { fnv1a(id.get(&strings)) } else { fnv1a_pair(&source_id, b':', provider_id.get(&strings)) };
             index.entry(hash).or_insert(i as u32);
-            entries.push(Entry { name, logo, provider_id, id, url, plot, number, cat_idx, year, rating_x10, catchup_days, ext_idx, kind });
+            entries.push(Entry {
+                name_off: name.off,
+                name_len: name.len,
+                logo_off: logo.off,
+                logo_len: logo.len,
+                provider_id_off: provider_id.off,
+                provider_id_len: provider_id.len,
+                id_off: id.off,
+                id_len: id.len,
+                url_off: url.off,
+                url_len: url.len,
+                plot_off: plot.off,
+                plot_len: plot.len,
+                epg_channel_id_off: epg_channel_id.off,
+                epg_channel_id_len: epg_channel_id.len,
+                number,
+                cat_idx,
+                year,
+                rating_x10,
+                catchup_days,
+                ext_idx,
+                kind,
+            });
         }
         Some((ts, Catalog { source_id, categories, extra_group_ids, exts, strings, entries, index }))
     }
@@ -656,6 +706,7 @@ pub struct EntryInput<'a> {
     pub group_id: Option<&'a str>,
     pub url: &'a str,
     pub plot: Option<&'a str>,
+    pub epg_channel_id: Option<&'a str>,
     pub number: Option<i64>,
     pub catchup_days: Option<i64>,
     pub year: u16,
@@ -744,19 +795,19 @@ impl CatalogBuilder {
         let e = &self.entries[at];
         match custom_id {
             Some(cid) => {
-                if e.id.len > 0 {
-                    e.id.get(&self.strings) == cid
+                if e.id_len > 0 {
+                    e.id().get(&self.strings) == cid
                 } else {
                     cid.strip_prefix(self.source_id.as_str())
                         .and_then(|r| r.strip_prefix(':'))
-                        .is_some_and(|pid| pid == e.provider_id.get(&self.strings))
+                        .is_some_and(|pid| pid == e.provider_id().get(&self.strings))
                 }
             }
             None => {
-                if e.id.len == 0 {
-                    e.provider_id.get(&self.strings) == provider_id
+                if e.id_len == 0 {
+                    e.provider_id().get(&self.strings) == provider_id
                 } else {
-                    e.id.get(&self.strings)
+                    e.id().get(&self.strings)
                         .strip_prefix(self.source_id.as_str())
                         .and_then(|r| r.strip_prefix(':'))
                         .is_some_and(|pid| pid == provider_id)
@@ -780,13 +831,28 @@ impl CatalogBuilder {
         let ext_idx = self.resolve_ext(input.ext);
         let entry_idx = self.entries.len() as u32;
         self.index.entry(hash).or_insert(entry_idx);
+        let name = push_span(&mut self.strings, input.name);
+        let logo = input.logo.map_or(Span::default(), |s| push_span(&mut self.strings, s));
+        let provider_id = push_span(&mut self.strings, input.provider_id);
+        let id = input.custom_id.map_or(Span::default(), |s| push_span(&mut self.strings, s));
+        let url = push_span(&mut self.strings, input.url);
+        let plot = input.plot.map_or(Span::default(), |s| push_span(&mut self.strings, s));
+        let epg_channel_id = input.epg_channel_id.map_or(Span::default(), |s| push_span(&mut self.strings, s));
         let e = Entry {
-            name: push_span(&mut self.strings, input.name),
-            logo: input.logo.map_or(Span::default(), |s| push_span(&mut self.strings, s)),
-            provider_id: push_span(&mut self.strings, input.provider_id),
-            id: input.custom_id.map_or(Span::default(), |s| push_span(&mut self.strings, s)),
-            url: push_span(&mut self.strings, input.url),
-            plot: input.plot.map_or(Span::default(), |s| push_span(&mut self.strings, s)),
+            name_off: name.off,
+            name_len: name.len,
+            logo_off: logo.off,
+            logo_len: logo.len,
+            provider_id_off: provider_id.off,
+            provider_id_len: provider_id.len,
+            id_off: id.off,
+            id_len: id.len,
+            url_off: url.off,
+            url_len: url.len,
+            plot_off: plot.off,
+            plot_len: plot.len,
+            epg_channel_id_off: epg_channel_id.off,
+            epg_channel_id_len: epg_channel_id.len,
             number: input.number.and_then(|n| i32::try_from(n).ok()).filter(|&n| n != i32::MIN).unwrap_or(i32::MIN),
             cat_idx,
             year: input.year,
@@ -964,11 +1030,30 @@ pub enum StartPage {
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
+pub enum LiveFormat {
+    #[default]
+    Hls,
+    Ts,
+}
+
+impl LiveFormat {
+    pub fn ext(self) -> &'static str {
+        match self {
+            LiveFormat::Hls => "m3u8",
+            LiveFormat::Ts => "ts",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
 pub enum SortOrder {
     #[default]
     Provider,
     Asc,
     Desc,
+    Year,
+    Rating,
 }
 
 impl SortOrder {
@@ -977,6 +1062,8 @@ impl SortOrder {
             SortOrder::Provider => 0,
             SortOrder::Asc => 1,
             SortOrder::Desc => 2,
+            SortOrder::Year => 3,
+            SortOrder::Rating => 4,
         }
     }
 
@@ -984,6 +1071,8 @@ impl SortOrder {
         match v {
             1 => SortOrder::Asc,
             2 => SortOrder::Desc,
+            3 => SortOrder::Year,
+            4 => SortOrder::Rating,
             _ => SortOrder::Provider,
         }
     }
@@ -992,9 +1081,14 @@ impl SortOrder {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    /// Selected source id; None falls back to the first configured source.
+    pub active_source_id: Option<String>,
     pub hardware_decoding: Hwdec,
     pub deinterlace: Deinterlace,
     pub video_fit: VideoFit,
+    pub live_format: LiveFormat,
+    /// Automatically reconnect when an active live stream drops unexpectedly.
+    pub live_auto_reconnect: bool,
     pub default_volume: u8,
     /// Persist volume adjustments made in the player back to `default_volume`.
     pub remember_volume: bool,
@@ -1032,6 +1126,10 @@ pub struct Settings {
     pub clean_titles: bool,
     /// Check GitHub Releases automatically on startup.
     pub auto_update_check: bool,
+    /// Hide adult/XXX categories across Live TV, Movies and TV Shows.
+    pub hide_adult: bool,
+    /// Per-source hidden categories (`"{source_id}:{category_name}"`).
+    pub hidden_categories: Vec<String>,
     pub country_filter: Vec<String>,
     pub language_filter: Vec<String>,
 }
@@ -1039,9 +1137,12 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            active_source_id: None,
             hardware_decoding: Hwdec::Auto,
             deinterlace: Deinterlace::Auto,
             video_fit: VideoFit::Fit,
+            live_format: LiveFormat::Hls,
+            live_auto_reconnect: true,
             default_volume: 80,
             remember_volume: false,
             subtitles: SubtitleMode::Off,
@@ -1063,6 +1164,8 @@ impl Default for Settings {
             clock_24h: true,
             clean_titles: true,
             auto_update_check: true,
+            hide_adult: false,
+            hidden_categories: Vec::new(),
             country_filter: Vec::new(),
             language_filter: Vec::new(),
         }
@@ -1071,12 +1174,14 @@ impl Default for Settings {
 
 impl Settings {
     /// Reset playback, interface, player and update preferences while keeping
-    /// filters and any custom libmpv path intact.
+    /// the active source, filters and any custom libmpv path intact.
     pub fn reset_preferences(&mut self) {
+        let keep_active = self.active_source_id.clone();
         let keep_libmpv = self.libmpv_path.clone();
         let keep_countries = std::mem::take(&mut self.country_filter);
         let keep_languages = std::mem::take(&mut self.language_filter);
         *self = Settings {
+            active_source_id: keep_active,
             libmpv_path: keep_libmpv,
             country_filter: keep_countries,
             language_filter: keep_languages,
@@ -1109,6 +1214,7 @@ mod tests {
             group_id: Some("10"),
             url: "",
             plot: None,
+            epg_channel_id: Some("cnn.us"),
             number: Some(42),
             catchup_days: Some(3),
             year: 0,
@@ -1125,6 +1231,7 @@ mod tests {
             group_id: Some("10"),
             url: "",
             plot: None,
+            epg_channel_id: None,
             number: None,
             catchup_days: None,
             year: 0,
@@ -1140,6 +1247,7 @@ mod tests {
             group_id: Some("20"),
             url: "http://stream.example/200.mkv",
             plot: Some("Desert planet."),
+            epg_channel_id: None,
             number: None,
             catchup_days: None,
             year: 2021,
@@ -1160,6 +1268,7 @@ mod tests {
         let e0 = loaded.find("src1:100").unwrap();
         assert_eq!(e0.name(), "CNN HD");
         assert_eq!(e0.group(), Some("US | News"));
+        assert_eq!(e0.epg_channel_id(), Some("cnn.us"));
         assert_eq!(e0.number(), Some(42));
         assert_eq!(e0.catchup_days(), Some(3));
 
@@ -1193,6 +1302,10 @@ mod tests {
         assert!(old.clock_24h);
         assert!(old.clean_titles);
         assert!(old.auto_update_check);
+        assert_eq!(old.live_format, LiveFormat::Hls);
+        assert!(old.live_auto_reconnect);
+        assert!(!old.hide_adult);
+        assert!(old.active_source_id.is_none());
 
         // Resetting preferences keeps filters and any custom libmpv path.
         let mut s = Settings {

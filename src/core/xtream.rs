@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use super::m3u::is_separator;
 use super::model::{
-    Catalog, CatalogBuilder, Channel, EntryInput, EpgEntry, Episode, MovieInfo, Season, SeriesInfo, Source, SourceSpec, StreamKind,
+    Catalog, CatalogBuilder, Channel, EntryInput, EpgEntry, Episode, LiveFormat, MovieInfo, Season, SeriesInfo, Source, SourceSpec, StreamKind,
     parse_rating_x10, parse_year,
 };
 use super::net::{get_json, get_json_seed};
@@ -79,16 +79,35 @@ fn stream_url(c: &Creds, segment: &str, id: &str, ext: &str) -> String {
 
 /// The stream URL for a live channel, movie or episode, built when it plays so that
 /// nothing saved to disk holds the password. None for a show (it has episodes instead).
-pub fn play_url(src: &Source, ch: &Channel) -> Option<String> {
+pub fn play_url(src: &Source, ch: &Channel, live_format: LiveFormat) -> Option<String> {
     let c = creds(src).ok()?;
     let ext = ch.container_extension.as_deref().filter(|e| !e.trim().is_empty()).unwrap_or("mp4");
     let (segment, ext) = match ch.kind {
-        StreamKind::Live => ("live", "m3u8"),
+        StreamKind::Live => ("live", live_format.ext()),
         StreamKind::Movie => ("movie", ext),
         StreamKind::Series if ch.is_episode() => ("series", ext),
         StreamKind::Series => return None,
     };
     Some(stream_url(&c, segment, &ch.provider_id, ext))
+}
+
+/// Xtream timeshift (catch-up) URL for a past programme on a channel with `catchup_days > 0`.
+pub fn catchup_url(src: &Source, ch: &Channel, start_ms: i64, end_ms: i64, live_format: LiveFormat) -> Option<String> {
+    if ch.kind != StreamKind::Live || !ch.catchup_days.is_some_and(|d| d > 0) || end_ms <= start_ms {
+        return None;
+    }
+    let c = creds(src).ok()?;
+    let dur_min = ((end_ms - start_ms) + 59_999) / 60_000;
+    let start = chrono::DateTime::from_timestamp_millis(start_ms)?;
+    let start_str = start.format("%Y-%m-%d:%H-%M").to_string();
+    Some(format!(
+        "{}/timeshift/{}/{}/{dur_min}/{start_str}/{}.{}",
+        c.base,
+        urlencoding::encode(c.username),
+        urlencoding::encode(c.password),
+        ch.provider_id,
+        live_format.ext()
+    ))
 }
 
 /// Strings or numbers as a string (ids come both ways).
@@ -294,6 +313,7 @@ pub struct RawStream {
     stream_icon: Lax,
     cover: Lax,
     category_id: Lax,
+    epg_channel_id: Lax,
     tv_archive: Lax,
     tv_archive_duration: Lax,
     rating: Lax,
@@ -348,6 +368,7 @@ fn push_raw(builder: &mut CatalogBuilder, kind: StreamKind, s: &RawStream) {
         group_id,
         url: "",
         plot,
+        epg_channel_id: (kind == StreamKind::Live).then_some(s.epg_channel_id.0.as_deref()).flatten(),
         number: s.num.int(),
         catchup_days,
         year,
@@ -685,7 +706,13 @@ mod tests {
         assert_eq!(ch.catchup_days, Some(7));
         assert_eq!(ch.logo, None);
         assert_eq!(ch.url, "");
-        assert_eq!(play_url(&src(), &ch).unwrap(), "http://host:8080/live/u%20ser/p%26w/10.m3u8");
+        assert_eq!(play_url(&src(), &ch, LiveFormat::Hls).unwrap(), "http://host:8080/live/u%20ser/p%26w/10.m3u8");
+        assert_eq!(play_url(&src(), &ch, LiveFormat::Ts).unwrap(), "http://host:8080/live/u%20ser/p%26w/10.ts");
+        assert_eq!(ch.epg_channel_id.as_deref(), Some("cnn"));
+        assert_eq!(
+            catchup_url(&src(), &ch, 1_700_000_000_000, 1_700_003_600_000, LiveFormat::Ts).unwrap(),
+            "http://host:8080/timeshift/u%20ser/p%26w/60/2023-11-14:22-13/10.ts"
+        );
         // Provider order, not alphabetical.
         assert_eq!(cat.categories[0].name, "US | News");
         assert_eq!(cat.categories[0].count, 1);
@@ -696,7 +723,7 @@ mod tests {
     fn maps_vod() {
         let cat = map_vod(&src(), Vec::new(), list(json!([{"name": "M", "stream_id": 5, "rating": 7.5, "container_extension": "mkv"}])));
         let ch = cat.get(0).unwrap().to_channel();
-        assert_eq!(play_url(&src(), &ch).unwrap(), "http://host:8080/movie/u%20ser/p%26w/5.mkv");
+        assert_eq!(play_url(&src(), &ch, LiveFormat::Hls).unwrap(), "http://host:8080/movie/u%20ser/p%26w/5.mkv");
         assert_eq!(ch.rating.as_deref(), Some("7.5"));
         assert!(cat.categories.is_empty());
         let info = map_vod_info(&json!({"info": {"plot": " Heist ", "movie_image": "i.example/p.jpg", "duration_secs": "5400", "cast": ""}}));
@@ -732,7 +759,7 @@ mod tests {
         assert_eq!(s1[1].channel.name, "Episode 2");
         assert_eq!(s1[1].channel.id, "s:ep:102");
         assert!(s1[1].channel.is_episode() && !s1[1].channel.is_show());
-        assert_eq!(play_url(&src(), &s1[1].channel).unwrap(), "http://host:8080/series/u%20ser/p%26w/102.mkv");
+        assert_eq!(play_url(&src(), &s1[1].channel, LiveFormat::Hls).unwrap(), "http://host:8080/series/u%20ser/p%26w/102.mkv");
     }
 
     #[test]

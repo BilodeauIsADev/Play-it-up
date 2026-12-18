@@ -191,6 +191,10 @@ pub fn item_entry(e: EntryRef<'_>, clean: bool) -> Item {
         rating: e.rating_x10().map(format_rating_x10).unwrap_or_default().into(),
         num: e.number().map(|n| n.to_string()).unwrap_or_default().into(),
         progress: 0.0,
+        source_tag: "".into(),
+        continuing: false,
+        watched: false,
+        catchup: e.catchup_days().is_some_and(|d| d > 0),
     }
 }
 
@@ -253,6 +257,10 @@ pub fn item(ch: &Channel, clean: bool) -> Item {
         rating: rating(&ch.rating).into(),
         num: ch.number.map(|n| n.to_string()).unwrap_or_default().into(),
         progress: 0.0,
+        source_tag: "".into(),
+        continuing: false,
+        watched: false,
+        catchup: ch.catchup_days.is_some_and(|d| d > 0),
     }
 }
 
@@ -297,20 +305,26 @@ pub fn guide_times(start: i64, clock_24h: bool) -> Vec<slint::SharedString> {
     (0..4).map(|i| hhmm(start + i * HALF_HOUR_MS, clock_24h).into()).collect()
 }
 
-pub fn programs(entries: &[EpgEntry], start: i64, now: i64, clock_24h: bool) -> Vec<Program> {
+pub fn programs(entries: &[EpgEntry], start: i64, now: i64, clock_24h: bool, catchup_days: Option<i64>) -> Vec<Program> {
     let end = start + GUIDE_SPAN_MS;
+    let catchup_floor = catchup_days.filter(|d| *d > 0).map(|d| now - d * 24 * 60 * 60 * 1000);
     entries
         .iter()
         .filter(|e| e.end > start && e.start < end && e.end > e.start)
         .map(|e| {
             let (a, b) = (e.start.max(start), e.end.min(end));
             let on = e.start <= now && now < e.end;
+            let past = e.end <= now;
+            let catchup = past && catchup_floor.is_some_and(|floor| e.start >= floor);
             Program {
                 title: e.title.as_str().into(),
                 time: format!("{} – {}", hhmm(e.start, clock_24h), hhmm(e.end, clock_24h)).into(),
                 x: (a - start) as f32 / GUIDE_SPAN_MS as f32,
                 w: (b - a) as f32 / GUIDE_SPAN_MS as f32,
                 now: on,
+                past,
+                catchup,
+                slot: format!("{}:{}", e.start, e.end).into(),
                 done: if on { (now - a) as f32 / (b - a).max(1) as f32 } else { 0.0 },
             }
         })
@@ -409,12 +423,15 @@ mod tests {
         let min = 60_000;
         let e = |a: i64, b: i64| EpgEntry { channel_id: "c".into(), title: "t".into(), description: None, start: start + a * min, end: start + b * min };
         // Starts before the window, runs into it, and is on now.
-        let p = programs(&[e(-30, 60), e(60, 200), e(300, 400)], start, start + 45 * min, true);
+        let p = programs(&[e(-30, 60), e(60, 200), e(300, 400)], start, start + 45 * min, true, Some(3));
         assert_eq!(p.len(), 2);
         assert_eq!((p[0].x, p[0].w), (0.0, 0.5));
-        assert!(p[0].now && (p[0].done - 0.75).abs() < 1e-6);
+        assert!(p[0].now && !p[0].past && !p[0].catchup && (p[0].done - 0.75).abs() < 1e-6);
         assert_eq!((p[1].x, p[1].w), (0.5, 0.5));
         assert!(!p[1].now);
+        let past_p = programs(&[e(0, 30)], start, start + 60 * min, true, Some(3));
+        assert_eq!(past_p.len(), 1);
+        assert!(past_p[0].past && past_p[0].catchup);
         assert_eq!(now_info(&[e(30, 90)], start + 60 * min, true).left, "30 min left");
         assert!(now_info(&[], 0, true).progress < 0.0);
         let t12 = hhmm(start, false);
